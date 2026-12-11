@@ -188,6 +188,11 @@ class RunSummary:
     file_errors: int = 0
     destination: Path | None = None
     transfer_journal: Path | None = None
+    discovery_status: bool = False
+    rare_people: int = 0
+    unconfirmed_people: int = 0
+    provisional_faces: int = 0
+    provisional_csv: Path | None = None
 
 
 class CancelledError(RuntimeError):
@@ -1469,7 +1474,7 @@ class ChildFaceFinder:
                  f'из кэша={checked}; нет актуальной записи={len(by_path)-checked}')
         return totals
 
-    def _local_observations(self, jobs, temp_dir, rejected, *, score=False):
+    def _local_observations(self, jobs, temp_dir, rejected, *, score=False, cache_kind=None):
         """Bounded per-photo batches. Only the consumer touches SQLite or
         accepts identities; worker threads produce independent model observations."""
         if not jobs:
@@ -1479,7 +1484,7 @@ class ChildFaceFinder:
         try:
             key = signature(self.settings, self.engine, False, MODEL_DIR)
             if key:
-                local_key = key + (':missing-v1' if score else ':local-v1')
+                local_key = key + (cache_kind or (':missing-v1' if score else ':local-v1'))
                 cache = AnalysisCache(cache_path(), local_key, self.log,
                                       self.settings.cache_max_mib * 1048576, self.settings.cache_days)
         except Exception as exc:
@@ -1576,8 +1581,196 @@ class ChildFaceFinder:
         finally:
             if cache:
                 cache.close(report=False)
-                self.log(f'Кэш {"пропущенных лиц" if score else "локальной детекции"}: по файлу={cache.hits}; '
+                self.log(f'Кэш {"локальной детекции без эталонов" if cache_kind else "пропущенных лиц" if score else "локальной детекции"}: по файлу={cache.hits}; '
                          f'по пикселям={cache.pixel_hits}; новый анализ={cache.misses}; сохранено={cache.saved}; ошибок={cache.errors}')
+
+    def _retry_discovery_faces(self, analyses, details, names, galleries, anchor_ids, temp_dir):
+        """Bounded recovery using frozen galleries or independent temporal evidence.
+
+        Gallery-only and one-sided context require two other original anchor
+        photos. Geometry-only boxes still need two-sided temporal evidence.
+        """
+        from discovery_context import context_slots, normalized
+        from identity_refinement import distances
+        if not names or getattr(self.engine, 'detector', None) is None:
+            return {}
+        started = perf_counter()
+        threshold = self.settings.match_threshold
+        margin = max(1e-6, self.settings.ambiguity_margin)
+        direct_limit = min(.40, threshold)
+        slack = search_candidate_slack(self.settings.search_depth)
+        frozen = {k:v[0] for k,v in details.items() if v[0] is not None}
+        by_name = dict(zip(names, galleries))
+        references = ReferenceSet(names, np.concatenate(galleries),
+            np.repeat(np.arange(len(names), dtype=np.int32), [len(g) for g in galleries]), 0)
+        diagnostics = defaultdict(int)
+        # Only original anchors, at most one per identity and photograph.
+        # Keep actual photo provenance, not merely two vectors in a gallery.
+        support = defaultdict(dict)
+        for a in analyses:
+            self._check_cancel()
+            if getattr(a,'source_stamp',None) and file_stamp(a.path)!=a.source_stamp:
+                continue
+            for f in a.faces:
+                name = frozen.get(id(f))
+                if id(f) not in anchor_ids or name not in by_name:
+                    continue
+                if recognition_issues(f,anchor=True,min_face_px=self.settings.min_face_px,
+                                      blur_threshold=self.settings.blur_threshold):
+                    continue
+                v = normalized(f)
+                if v is not None:
+                    support[name].setdefault(a.path,v)
+        support = {name:(list(rows),np.stack(list(rows.values()))) for name,rows in support.items()}
+        def corroborated(name, path, v, limit):
+            if name not in support or v is None:
+                return False
+            paths, matrix = support[name]
+            return sum(p!=path and d<=limit+1e-6 for p,d in zip(paths,distances(matrix,v))) >= 2
+        def large_enough(f):
+            return min(f.bbox[2]-f.bbox[0], f.bbox[3]-f.bbox[1]) >= max(24,self.settings.min_face_px*.5)
+        candidates = {}
+        def propose(a,f,name,d,v1,v2,mode):
+            priority = {'тройка':0,'пара':1,'галерея':2}[mode]
+            row = (priority,d,str(a.path).casefold(),f.bbox,a,f,name,v1,v2,mode)
+            key = (id(f),name)
+            if key not in candidates or row[:4]<candidates[key][:4]:
+                candidates[key] = row
+        for a,f,name,left,right in context_slots(analyses, frozen, anchor_ids, self._check_cancel,
+                max_gap_seconds=self.settings.series_max_gap_seconds,
+                max_filename_gap=self.settings.series_max_filename_gap, diagnostics=diagnostics,pairs=True):
+            if id(f) in frozen:
+                continue
+            if not large_enough(f):
+                diagnostics['малый размер'] += 1
+                continue
+            v1,v2 = normalized(left),normalized(right) if right is not None else None
+            v = normalized(f)
+            if v1 is None or (right is not None and (v2 is None or float(1-v1@v2)>direct_limit)):
+                diagnostics['нет согласия соседних образцов'] += 1
+                continue
+            d = float(distances(by_name[name],v).min()) if v is not None else threshold
+            if v is not None:
+                old = self._match_face(f,references)
+                if (d > threshold + slack or (old[1]!=name and old[2]+margin < d)):
+                    diagnostics['исходный embedding противоречит контексту'] += 1
+                    continue
+            if right is None and (v is None or float(1-v@v1)>threshold+slack
+                                  or not corroborated(name,a.path,v,threshold+slack)):
+                diagnostics['недостаточно подтверждений пары'] += 1
+                continue
+            propose(a,f,name,d,v1,v2,'тройка' if right is not None else 'пара')
+        # Independent gallery route does not require adjacent files or EXIF.
+        for a in analyses:
+            self._check_cancel()
+            occupied = {frozen[id(f)] for f in a.faces if id(f) in frozen}
+            for f in a.faces:
+                self._check_cancel()
+                if id(f) in frozen or not large_enough(f):
+                    continue
+                v = normalized(f)
+                if v is None:
+                    diagnostics['галерея: нет embedding'] += 1
+                    continue
+                _,name,d,_,second,_ = self._match_face(f,references)
+                if not name or d>threshold+slack:
+                    diagnostics['галерея: далёкое совпадение'] += 1
+                    continue
+                if second is not None and second-d<margin:
+                    diagnostics['галерея: конкурент'] += 1
+                    continue
+                if name in occupied:
+                    diagnostics['галерея: ID уже в кадре'] += 1
+                    continue
+                if not corroborated(name,a.path,v,threshold+slack):
+                    diagnostics['галерея: мало опорных фотографий'] += 1
+                    continue
+                propose(a,f,name,d,None,None,'галерея')
+        # Multiple routes for the same face and ID are deduplicated; disagreeing
+        # routes and multiple candidates for one ID in a photo are rejected.
+        face_count, target_count = defaultdict(int), defaultdict(int)
+        for _,_,_,_,a,f,name,*_ in candidates.values():
+            face_count[id(f)] += 1
+            target_count[(a.path,name)] += 1
+        max_total,max_per_photo,_,_ = search_limits(self.settings.search_depth,len(analyses))
+        jobs = defaultdict(list)
+        count = 0
+        modes = defaultdict(int)
+        for _,d,_,_,a,f,name,v1,v2,mode in sorted(candidates.values(),key=lambda c:c[:4]):
+            if face_count[id(f)] != 1 or target_count[(a.path,name)] != 1:
+                diagnostics['конфликт областей'] += 1
+                continue
+            if count >= max_total or len(jobs[a.path]) >= max_per_photo:
+                continue
+            jobs[a.path].append((a,f.bbox,(f,name,v1,v2,mode,d)))
+            modes[mode] += 1
+            count += 1
+        self.log(f'Локальная детекция без эталонов: перспективных={len(candidates)}; выбрано={count}; '
+                 f'галерея={modes["галерея"]}; пара={modes["пара"]}; тройка={modes["тройка"]}; '
+                 f'лимит={max_total}/{max_per_photo} на кадр; ' + '; '.join(f'{k}={v}' for k,v in sorted(diagnostics.items())))
+        restored = {}
+        recovered_modes = defaultdict(int)
+        rejected = defaultdict(int)
+        attempts = 0
+        for path,group,stamp,observations in self._local_observations(jobs,temp_dir,rejected,
+                                        score=True,cache_kind=':discover-local-v1'):
+            a = group[0][0]
+            proposals = []
+            for (_,_,(f,name,v1,v2,mode,old_distance)),(new,error) in zip(group,observations):
+                self._check_cancel()
+                attempts += 1
+                self.progress(attempts,count,f'Локальная детекция без эталонов: {path.name}')
+                if error or new is None:
+                    rejected[error or 'нет уверенной детекции'] += 1
+                    continue
+                if (new.det_score < max(.40,self.settings.detector_threshold)
+                        or _bbox_iou(new.bbox,f.bbox) < .5
+                        or any(other is not f and _bbox_iou(new.bbox,other.bbox)>=.35 for other in a.faces)):
+                    rejected['нет однозначной детекции'] += 1
+                    continue
+                if recognition_issues(new,min_face_px=self.settings.min_face_px,blur_threshold=self.settings.blur_threshold):
+                    rejected['качество распознавания'] += 1
+                    continue
+                v = normalized(new)
+                info = self._match_face(new,references)
+                if (info[0]!=name or v is None
+                        or any(float(1-v@w)>direct_limit+1e-6 for w in (v1,v2) if w is not None)
+                        or any(details[id(other)][0]==name for other in a.faces)):
+                    rejected['нет согласия галереи и соседей'] += 1
+                    continue
+                if mode != 'тройка' and not corroborated(name,path,v,direct_limit):
+                    rejected['нет согласия двух опорных фотографий'] += 1
+                    continue
+                if old_distance > threshold and info[2] > old_distance-.015:
+                    rejected['нет улучшения дистанции'] += 1
+                    continue
+                if f.det_score < .25 and new.det_score < f.det_score+.10:
+                    rejected['нет улучшения детекции'] += 1
+                    continue
+                proposals.append((f,new,info,mode))
+            if file_stamp(path)!=stamp:
+                rejected['файл изменился'] += len(proposals)
+                continue
+            for i,(f,new,info,mode) in enumerate(proposals):
+                if any(i!=j and (info[0]==other_info[0] or _bbox_iou(new.bbox,other.bbox)>=.35)
+                       for j,(_,other,other_info,_) in enumerate(proposals)):
+                    rejected['конфликт повторных назначений'] += 1
+                    continue
+                new.quality_reasons = list(dict.fromkeys(f.quality_reasons+new.quality_reasons))
+                if f.preference_score is not None:
+                    new.preference_score = f.preference_score
+                new.source = 'discover-local'
+                for field_name in FaceRecord.__dataclass_fields__:
+                    setattr(f,field_name,getattr(new,field_name))
+                details[id(f)] = info
+                restored[id(f)] = 'discover-local'
+                recovered_modes[mode] += 1
+                if self.settings.verbose_diagnostics:
+                    self.log(f'{path.name}: локальная детекция без эталонов; ID={info[0]}; distance={info[2]:.4f}; bbox={f.bbox}; основание={mode}')
+        self.log(f'Локальная детекция без эталонов: попыток={attempts}; определено={len(restored)}; '
+                 f'галерея={recovered_modes["галерея"]}; пара={recovered_modes["пара"]}; тройка={recovered_modes["тройка"]}; '
+                 f'время={perf_counter()-started:.3f} с; ' + '; '.join(f'{k}={v}' for k,v in sorted(rejected.items())))
+        return restored
 
     def _retry_reference_faces(self, analyses, details, references, expanded_references, temp_dir):
         """One bounded local retry for existing, plausible unresolved detections.
@@ -1853,7 +2046,7 @@ class ChildFaceFinder:
             self.log(f"Время этапа — {name}: {now - stage_started:.3f} с")
             stage_started = now
 
-        self.log("Алгоритм распознавания: identity-refinement-4.6")
+        self.log("Алгоритм распознавания: identity-refinement-4.13")
         self.log(f"Глубина поиска: {getattr(self.settings, 'search_depth', 'standard')}")
         self._check_cancel()
         workflow = getattr(self.settings, 'workflow', None)
@@ -1940,6 +2133,8 @@ class ChildFaceFinder:
             analyses.sort(key=lambda a: (str(a.path).casefold(), str(a.path)))
             discovered = {}
             discovery_details = {}
+            discovery_statuses = {}
+            discovery_status_reasons = {}
             if references is None:
                 def check_cancel():
                     if self.cancel_event.is_set():
@@ -1954,8 +2149,14 @@ class ChildFaceFinder:
                     blur_threshold=self.settings.blur_threshold,
                     log=self.log,
                     galleries_out=galleries,
+                    production_average=True,
+                    status_out=discovery_statuses if workflow is not None else None,
+                    status_reasons_out=discovery_status_reasons,
                     max_gap_seconds=getattr(self.settings, "series_max_gap_seconds", 12.),
                     max_filename_gap=getattr(self.settings, "series_max_filename_gap", 5),
+                    contextual=getattr(self.settings, 'search_depth', 'standard') != 'fast',
+                    retry=(lambda aa, dd, nn, gg, anchors: self._retry_discovery_faces(
+                        aa, dd, nn, gg, anchors, temp_dir)) if getattr(self.settings, 'search_depth', 'standard') != 'fast' else None,
                 )
                 references = ReferenceSet(
                     person_ids=names,
@@ -1968,6 +2169,11 @@ class ChildFaceFinder:
                 self._preserve_primary_pass(analyses, references, temp_dir)
                 stage_done("Сохранение уверенных базовых наблюдений")
             metadata_people: dict[Path, set[str]] = defaultdict(set)
+            provisional_people: dict[Path, set[str]] = defaultdict(set)
+            provisional_rows = []
+            identity_review_photos = set()
+            provisional_ids = set()
+            provisional_faces = 0
 
             # Первый проход matching: только исходные пользовательские эталоны.
             base_matches: dict[int, list[tuple[FaceRecord, tuple[str | None, str, float, str | None, float | None, str | None]]]] = {}
@@ -2150,6 +2356,25 @@ class ChildFaceFinder:
                          f"локальная детекция=+{len(local_recovered)}; пропущенные лица=+{len(missing_recovered)}")
                 stage_done("Поиск пропущенных лиц по серии")
 
+            if references_dir is not None:
+                excluded = 0
+                for analysis in analyses:
+                    for face in analysis.faces:
+                        self._check_cancel()
+                        info = final_details[id(face)]
+                        if info[0] is None:
+                            continue
+                        issues = recognition_issues(face, min_face_px=self.settings.min_face_px,
+                                                    blur_threshold=self.settings.blur_threshold)
+                        direct = self._match_face(face, references) if not issues else (
+                            None, info[1], info[2], info[3], info[4], '; '.join(issues))
+                        if direct[0] != info[0]:
+                            final_details[id(face)] = (None, *direct[1:5],
+                                'нет однозначного подтверждения исходным эталоном' +
+                                (': ' + direct[5] if direct[5] else ''))
+                            excluded += 1
+                self.log(f'Финальная проверка исходных эталонов: исключено={excluded}')
+                stage_done('Подтверждение исходными эталонами')
             self.engine.release_models()
             stage_done("Освобождение моделей")
 
@@ -2170,20 +2395,38 @@ class ChildFaceFinder:
                     recovered_by_anchor = id(face) in recovered_faces
                     if recovered_by_anchor and person_id is not None and id(face) not in refinement_sources:
                         recovered += 1
-                    if person_id is None or match_problem:
+                    status = discovery_statuses.get(person_id, 'confirmed')
+                    provisional = person_id is not None and status != 'confirmed'
+                    status_text = {'rare': 'редкий ID (два опорных кадра)',
+                                   'unconfirmed': 'неподтверждённый ID'}.get(status, '')
+                    if status == 'unconfirmed' and discovery_status_reasons.get(person_id):
+                        status_text += ' (' + discovery_status_reasons[person_id] + ')'
+                    if (references_dir is None and workflow is not None and
+                            (provisional or (person_id is None and not recognition_issues(
+                                face, min_face_px=self.settings.min_face_px, blur_threshold=self.settings.blur_threshold)))):
+                        identity_review_photos.add(analysis.path)
+                    if person_id is None or match_problem or provisional:
                         review_for_photo.append([
                             photo_id, relative_path, best_id,
                             f"{dist:.4f}" if math.isfinite(dist) else "",
                             second_id or "",
                             "" if second_dist is None else f"{second_dist:.4f}",
-                            match_problem or "неуверенное совпадение", face.source,
+                            '; '.join(x for x in (match_problem, status_text) if x) or "неуверенное совпадение", face.source,
                             ",".join(str(v) for v in face.bbox),
-                            "определено, проверить" if person_id is not None else "не определено",
+                            status_text if provisional else ("определено, проверить" if person_id is not None else "не определено"),
                         ])
                     if person_id is None:
                         continue
 
                     identified_faces += 1
+                    if provisional:
+                        prefix = 'Редкое_' if status == 'rare' else 'Неподтверждённое_'
+                        provisional_people[analysis.path].add(prefix + person_id)
+                        provisional_ids.add(person_id)
+                        provisional_faces += 1
+                        provisional_rows.append([person_id, status_text, photo_id, relative_path,
+                                                 ','.join(str(v) for v in face.bbox)])
+                        continue  # never enter selection, regular CSV or transfer
                     metadata_people[analysis.path].add(person_id)
                     match_source = refinement_sources.get(id(face), "session-anchor" if recovered_by_anchor else face.source)
                     identity_details[(person_id, relative_path)] = (dist, refinement_sources.get(id(face), face.source), face, analysis.path)
@@ -2319,8 +2562,10 @@ class ChildFaceFinder:
             xmp_failed = 0
             self._check_cancel()
             if xmp_enabled:
-                people_by_photo = dict(metadata_people)
-                self.log(f"XMP: подготовлено файлов с подтверждёнными совпадениями: {len(people_by_photo)}")
+                people_by_photo = {p: set(metadata_people.get(p, ())) | set(provisional_people.get(p, ()))
+                                   for p in set(metadata_people) | set(provisional_people)}
+                self.log(f"XMP: подтверждённые ID на {len(metadata_people)} кадрах; "
+                         f"редкие и неподтверждённые ID на {len(provisional_people)} кадрах")
                 xmp_summary = XmpMetadataWriter(log=self.log).export(
                     people_by_photo,
                     best_photo_paths if (workflow is not None or self.settings.xmp_mark_best) else set(),
@@ -2330,7 +2575,7 @@ class ChildFaceFinder:
                     check_cancel=self._check_cancel,
                     **(dict(sync_people=True, write_people=workflow.people_enabled,
                             sync_labels=workflow.labels_enabled, best_label=workflow.best_label.strip(),
-                            legacy_best=False) if workflow is not None else {}),
+                            legacy_best=False, review_photos=identity_review_photos) if workflow is not None else {}),
                     rename_people={name.replace("Лицо_", "Ребёнок_", 1): name
                                    for name in references.person_ids if name.startswith("Лицо_")}
                                   if references_dir is None and workflow is None else None,
@@ -2347,7 +2592,18 @@ class ChildFaceFinder:
             if xmp_enabled and xmp_summary.embedded_written:
                 self._refresh_written_cache(analyses, xmp_summary.embedded_written, temp_dir)
                 stage_done("Проверка пикселей и актуализация кэша после XMP")
+            provisional_csv = None
             if csv_enabled:
+                if references_dir is None and workflow is not None:
+                    provisional_csv = output_csv.with_name(output_csv.stem + '_unconfirmed.csv')
+                    # Always refresh an existing report, even when there are no
+                    # tentative observations this time; do not leave stale IDs.
+                    if provisional_rows or provisional_csv.exists():
+                        self._write_csv_atomic(provisional_csv,
+                            ['Идентификатор цели', 'Статус', 'Номер фото', 'Исходный файл', 'Лицо (x1,y1,x2,y2)'],
+                            sorted(provisional_rows, key=lambda row: (row[0].casefold(), row[3].casefold())))
+                    else:
+                        provisional_csv = None
                 rows = match_rows
                 header = ["Идентификатор цели", "номер фото с этой целью", "Исходный файл"]
                 if workflow is not None:
@@ -2396,6 +2652,11 @@ class ChildFaceFinder:
             unidentified_faces=detected_faces - identified_faces,
             found_people=found_people,
             review_photos=review_photos,
+            discovery_status=references_dir is None and workflow is not None,
+            rare_people=sum(discovery_statuses[n] == 'rare' for n in provisional_ids),
+            unconfirmed_people=sum(discovery_statuses[n] == 'unconfirmed' for n in provisional_ids),
+            provisional_faces=provisional_faces,
+            provisional_csv=provisional_csv,
             reference_ids=len(references.person_ids),
             reference_files=references.file_count,
             photo_count=len(photo_paths),

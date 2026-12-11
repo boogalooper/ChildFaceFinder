@@ -838,6 +838,12 @@ class App(tk.Tk):
                     lines = [title, f'Фотографий в съёмке: {summary.photo_count}', f'Найдено людей: {summary.found_people}',
                              f'Лиц определено: {summary.identified_faces}; не определено: {summary.unidentified_faces}',
                              f'Фотографий для проверки: {summary.review_photos}']
+                    if getattr(summary, 'discovery_status', False):
+                        lines[2] = f'Подтверждённых ID: {summary.found_people}'
+                        lines.insert(3, f'Редких ID: {summary.rare_people}; неподтверждённых ID: {summary.unconfirmed_people}')
+                        lines.append(f'Наблюдений редких и неподтверждённых ID (вне отбора): {summary.provisional_faces}')
+                        if summary.provisional_csv is not None:
+                            lines.append(f'Отдельный CSV для проверки: {summary.provisional_csv}')
                     if summary.output_csv is not None:
                         lines += ['', f'Список CSV: {summary.output_csv}']
                     if summary.destination is not None:

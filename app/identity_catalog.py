@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from itertools import groupby
 from identity_refinement import merge_fragments, resolve_photo, refine_neighbours, distances as gallery_distances
+from robust_clustering import merge_robust, core_vectors
 
 import numpy as np
 from runtime_safety import atomic_path, file_snapshot
@@ -65,7 +66,9 @@ def _gallery(vectors, limit=8):
 
 def assign_identities(analyses, folder, threshold, margin, cancel, *, details=None,
                       min_face_px=45, blur_threshold=45, log=None, galleries_out=None,
-                      max_gap_seconds=12., max_filename_gap=5):
+                      max_gap_seconds=12., max_filename_gap=5, contextual=False, retry=None,
+                      dry_run=False, group_builder=None, refine_series=True,
+                      production_average=False, status_out=None, status_reasons_out=None):
     """Group reliable faces globally, then match weaker faces to frozen galleries.
 
     details holds the same match tuples as the reference matcher. Unresolved
@@ -78,7 +81,9 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
     path = Path(folder) / 'ChildFaceFinder_people.json'
     cancel()
     records = []
-    before = file_snapshot(path)
+    if group_builder is not None and not dry_run:
+        raise ValueError("Экспериментальная группировка разрешена только в режиме сравнения")
+    before = None if dry_run else file_snapshot(path)
     if before is not None:
         data = json.loads(before.decode('utf-8-sig'))
         if not isinstance(data, dict) or data.get('version') not in (1, 2):
@@ -174,38 +179,59 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
                         edges.append((float(row[j]), a, b))
             if start % 1024 == 0:
                 log(f'Группировка: сравнение образцов {min(start + 128, len(matrix))}/{len(matrix)}')
-    # Complete-link prevents a chain of lookalikes gradually joining two people.
-    for distance, a, b in sorted(set(edges)):
-        cancel()
-        if a in deferred or b in deferred:
-            continue
-        a, b = root(a), root(b)
-        if a == b:
-            continue
-        ga, gb = groups[a], groups[b]
-        if ga['photos'] & gb['photos'] or (ga['name'] and gb['name']):
-            continue
-        va, vb = np.stack(ga['vectors']), np.stack(gb['vectors'])
-        compatible = True
-        for start in range(0, len(va), 128):
+    built = None
+    if group_builder is not None:
+        built = group_builder([g for i, g in enumerate(groups) if i not in deferred],
+                              threshold, strict, margin, cancel, log)
+    elif production_average:
+        from experimental_clustering import production_groups
+        built = production_groups([g for i, g in enumerate(groups) if i not in deferred],
+                                  threshold, strict, margin, cancel, log)
+    if built is not None:
+        groups = built
+        # Context refinement expects galleries, even in the Average-link path.
+        for group in groups:
+            group['gallery'] = _gallery(group['vectors'])
+    else:
+        # Complete-link prevents a chain of lookalikes gradually joining two people.
+        for distance, a, b in sorted(set(edges)):
             cancel()
-            if np.any(1 - va[start:start + 128] @ vb.T > strict + 1e-6):
-                compatible = False
-                break
-        if not compatible:
-            continue
-        parents[b] = a
-        ga['name'] = ga['name'] or gb['name']
-        ga['vectors'].extend(gb['vectors'])
-        ga['photos'].update(gb['photos'])
-        ga['members'].extend(gb['members'])
-        gb['vectors'] = []
-        gb['photos'] = set()
-        gb['members'] = []
-    groups = [g for i, g in enumerate(groups) if root(i) == i and i not in deferred]
-    for group in groups:
-        group['gallery'] = _gallery(group['vectors'])
-    groups = merge_fragments(groups, threshold, strict, margin, cancel, log, gallery_builder=_gallery)
+            if a in deferred or b in deferred:
+                continue
+            a, b = root(a), root(b)
+            if a == b:
+                continue
+            ga, gb = groups[a], groups[b]
+            if ga['photos'] & gb['photos'] or (ga['name'] and gb['name']):
+                continue
+            va, vb = np.stack(ga['vectors']), np.stack(gb['vectors'])
+            compatible = True
+            for start in range(0, len(va), 128):
+                cancel()
+                if np.any(1 - va[start:start + 128] @ vb.T > strict + 1e-6):
+                    compatible = False
+                    break
+            if not compatible:
+                continue
+            parents[b] = a
+            ga['name'] = ga['name'] or gb['name']
+            ga['vectors'].extend(gb['vectors'])
+            ga['photos'].update(gb['photos'])
+            ga['members'].extend(gb['members'])
+            gb['vectors'] = []
+            gb['photos'] = set()
+            gb['members'] = []
+        groups = [g for i, g in enumerate(groups) if root(i) == i and i not in deferred]
+        for group in groups:
+            group['gallery'] = _gallery(group['vectors'])
+        log(f'Группировка: начальных групп={len(groups)}; отложено неоднозначных опор={len(deferred)}')
+        groups = merge_fragments(groups, threshold, strict, margin, cancel, log, gallery_builder=_gallery)
+        groups = merge_robust(groups, threshold, strict, margin, cancel, log, gallery_builder=_gallery)
+    robust_members = {i for g in groups if g.get('robust') for i in g['members']}
+    if contextual:
+        from discovery_context import merge_context_groups
+        groups = merge_context_groups(groups, entries, analyses, threshold, margin, cancel, log,
+                    gallery_builder=_gallery, max_gap_seconds=max_gap_seconds, max_filename_gap=max_filename_gap)
     number = max([int(n.split('_')[1]) for n in names_seen if re.fullmatch(r'Лицо_\d+', n)] or [0]) + 1
     for group in groups:
         if group['name'] is None:
@@ -214,8 +240,20 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
             group['name'] = f'Лицо_{number:04d}'
             names_seen.add(group['name'])
             number += 1
-        group['gallery'] = _gallery(group['vectors'])
+        group['gallery'] = _gallery(core_vectors(group['vectors'], strict) if robust_members.intersection(group['members']) else group['vectors'])
     names = [g['name'] for g in groups]
+    # Count distinct current ORIGINAL anchor photographs, not saved vectors,
+    # weak assignments or restored observations. A rerun cannot inflate support.
+    statuses = {g['name']: ('confirmed' if len(g['photos']) >= 3 else
+                            'rare' if len(g['photos']) == 2 else 'unconfirmed') for g in groups}
+    status_reasons = {}
+    if production_average and status_out is not None:
+        from identity_confirmation import audit_groups
+        statuses, status_reasons = audit_groups(groups, entries, threshold, margin, cancel, log)
+    if status_out is not None:
+        status_out.update(statuses)
+    if status_reasons_out is not None:
+        status_reasons_out.update(status_reasons)
     assignments = {}
     used = {}
     for group in groups:
@@ -263,10 +301,51 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
             details[id(face)] = info
             if info[0] is not None:
                 assignments[id(face)] = info[0]
-    refine_neighbours(analyses, details, names, [g['gallery'] for g in groups],
-                      threshold, margin, lambda f, **kw: not recognition_issues(f, **options, **kw),
-                      cancel, log, max_gap_seconds=max_gap_seconds, anchor_ids=anchor_ids,
-                      discovery_context=True, max_filename_gap=max_filename_gap)
+    if refine_series:
+        refine_neighbours(analyses, details, names, [g['gallery'] for g in groups],
+                          threshold, margin, lambda f, **kw: not recognition_issues(f, **options, **kw),
+                          cancel, log, max_gap_seconds=max_gap_seconds, anchor_ids=anchor_ids,
+                          discovery_context=True, max_filename_gap=max_filename_gap)
+    if retry is not None:
+        retry(analyses, details, names, [g['gallery'] for g in groups], anchor_ids)
+    if production_average and status_out is not None:
+        # The global assignment and contextual passes may propose a weak
+        # observation despite a close biometric competitor. Do not select it
+        # just because the other candidate was occupied. Confirmed groups
+        # additionally need two distinct ORIGINAL support photographs.
+        original_support = {}
+        for g in groups:
+            pairs = [(entries[i][0], np.asarray(entries[i][1].embedding, dtype=np.float32))
+                     for i in g['members']]
+            if pairs:
+                matrix = np.stack([v / np.linalg.norm(v) for _,v in pairs])
+                original_support[g['name']] = ([photo for photo,_ in pairs], matrix)
+        rejected = 0
+        for photo, face in entries:
+            cancel()
+            info = details[id(face)]
+            name = info[0]
+            if name is None or id(face) in anchor_ids:
+                continue
+            issue = recognition_issues(face, **options)
+            if not issue:
+                vector = np.asarray(face.embedding, dtype=np.float32)
+                vector = vector / np.linalg.norm(vector)
+                scores = sorted((float(gallery_distances(g['gallery'], vector).min()), g['name']) for g in groups)
+                if (scores[0][1] != name or scores[0][0] > threshold+1e-6 or
+                        (len(scores)>1 and scores[1][0]-scores[0][0] < max(margin, 1e-6))):
+                    issue = ['нет однозначного подтверждения галереей']
+                elif name in original_support and len(set(original_support[name][0])) >= 3:
+                    # Demoting a group must not relax its weak-assignment checks.
+                    photos, matrix = original_support[name]
+                    support = {p for p,d in zip(photos, gallery_distances(matrix, vector))
+                               if p != photo and d <= threshold+1e-6}
+                    if len(support) < 2:
+                        issue = ['мало исходных опорных кадров для подтверждённого ID']
+            if issue:
+                details[id(face)] = (None, *info[1:5], '; '.join(issue))
+                rejected += 1
+        log(f'Финальная проверка слабых назначений: исключено={rejected}')
     assignments = {id(face): details[id(face)][0] for _, face in entries
                    if details[id(face)][0] is not None}
     # Flag separate but similar groups for review, without forcing a merge.
@@ -287,10 +366,14 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
             details[id(face)] = (*old[:5], 'похожие отдельные группы: ' + ', '.join(warnings[name]))
     cancel()
     payload = {'version': 2, 'people': [
-        {'id': g['name'], 'embeddings': g['gallery'].tolist()} for g in groups
+        dict({'id': g['name'], 'embeddings': g['gallery'].tolist()},
+             **({'status': statuses[g['name']], 'anchor_photos': len(g['photos']),
+                 'status_reason': status_reasons.get(g['name'], '')}
+                if production_average else {})) for g in groups
     ]}
-    with atomic_path(path, expected=before, cancel=cancel) as temp:
-        temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    if not dry_run:
+        with atomic_path(path, expected=before, cancel=cancel) as temp:
+            temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
     observed = {}
     for photo, face in entries:
         name = assignments.get(id(face))
@@ -302,6 +385,10 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
         f'ID с похожими отдельными группами={sum(n in warnings for n in observed)}; '
         f'определено с предупреждением={sum(n in warnings for n in assignments.values())}; '
         f'не определено={len(entries)-len(assignments)}')
+    if status_out is not None:
+        log('Статус ID (по исходным опорным кадрам и согласованности): ' + '; '.join(
+            f'{title}={sum(statuses[n]==key for n in observed)}' for key,title in
+            [('confirmed','подтверждено'),('rare','редкие'),('unconfirmed','не подтверждено')]))
     if galleries_out is not None:
         galleries_out.update({g['name']: g['gallery'] for g in groups})
     return names, [g['gallery'][0] for g in groups], assignments

@@ -23,6 +23,8 @@ LR_NS = "http://ns.adobe.com/lightroom/1.0/"
 XMP_NS = "http://ns.adobe.com/xap/1.0/"
 IPTC_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
 CFF_NS = "https://childfacefinder.local/ns/1.0/"
+REVIEW_KEYWORD = "Проверить лица (ChildFaceFinder)"
+REVIEW_HIERARCHY = "ChildFaceFinder|Проверить лица"
 
 # Stable prefixes make generated sidecars readable and compatible with Adobe tools.
 ET.register_namespace("x", XMPMETA_NS)
@@ -274,6 +276,21 @@ class XmpMetadataWriter:
         return True
 
     @classmethod
+    def _sync_review_marker(cls, tree, marked):
+        """An owned keyword, deliberately NOT a People / PersonInImage tag."""
+        changed = False
+        for tag, marker in ((f"{{{DC_NS}}}subject", REVIEW_KEYWORD),
+                            (f"{{{LR_NS}}}hierarchicalSubject", REVIEW_HIERARCHY)):
+            desc = cls._description(tree.getroot(), tag)
+            if marked or desc.find(tag) is not None or tag in desc.attrib:
+                bag, values = cls._bag_values(desc, tag)
+                if marked:
+                    changed |= cls._append_unique(bag, values, [marker])
+                else:
+                    changed |= cls._remove_value(bag, marker)
+        return changed
+
+    @classmethod
     def _sync_label(cls, tree, label):
         root = tree.getroot()
         before = ET.tostring(root)
@@ -329,10 +346,12 @@ class XmpMetadataWriter:
         sync_labels: bool = False,
         best_label: str = 'Select',
         legacy_best: bool = True,
+        review_photos: set[Path] | None = None,
         progress=lambda done, total, name: None,
     ) -> XmpExportSummary:
         best_photos = best_photos or set()
-        candidates = set(people_by_photo) | set(all_photos or ()) | set(best_photos)
+        marked_review = review_photos or set()
+        candidates = set(people_by_photo) | set(all_photos or ()) | set(best_photos) | set(marked_review)
         groups = {}
         embedded = set()
         summary = XmpExportSummary()
@@ -362,7 +381,7 @@ class XmpMetadataWriter:
             if check_cancel:
                 check_cancel()
             image_path, xmp_path = siblings[0]
-            if not any(p in people_by_photo or p in best_photos for p, _ in siblings) and not xmp_path.exists():
+            if not any(p in people_by_photo or p in best_photos or p in marked_review for p, _ in siblings) and not xmp_path.exists():
                 continue
             summary.requested_files += 1
             if any(p in (preserve_photos or set()) for p, _ in siblings):
@@ -399,6 +418,8 @@ class XmpMetadataWriter:
                 changed = renamed
                 if sync_people and write_people:
                     changed = self._sync_people(tree, people) or changed
+                    if review_photos is not None:
+                        changed = self._sync_review_marker(tree, image_path in marked_review) or changed
                 elif write_people:
                     changed = self._merge(tree, people, image_path in best_photos if legacy_best else False) or changed
                 elif legacy_best:

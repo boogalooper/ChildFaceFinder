@@ -39,30 +39,46 @@ def test_workflow_matrix(engine_module, monkeypatch, tmp_path, scenario, output,
             runner.run(ref_arg, source, csv_path)
         return
     result = runner.run(ref_arg, source, csv_path)
-    expected = 'Иван' if scenario == 'references' else 'Лицо_0001'
-    assert result.found_people == 1
+    provisional = scenario == 'discover'
+    expected = 'Иван' if not provisional else 'Неподтверждённое_Лицо_0001'
+    assert result.found_people == int(not provisional)
     assert result.identified_faces == 1
+    assert result.unconfirmed_people == int(provisional)
+    assert result.provisional_faces == int(provisional)
     assert image.read_bytes() == b'original'
     if output == 'csv':
-        assert list(tmp_path.rglob('*.csv')) == [csv_path]
         rows = list(csv.reader(csv_path.open(encoding='utf-8-sig'), delimiter=';'))
-        assert rows[1][0] == expected
-        assert rows[1][3] == ('да' if best else '')
+        if provisional:
+            assert len(rows) == 1
+            assert result.provisional_csv == tmp_path/'list_unconfirmed.csv'
+            with result.provisional_csv.open(encoding='utf-8-sig') as file:
+                rows = list(csv.reader(file, delimiter=';'))
+                assert rows[1][0] == 'Лицо_0001'
+                assert rows[1][1].startswith('неподтверждённый')
+            assert len(list(tmp_path.rglob('*.csv'))) == 2
+        else:
+            assert list(tmp_path.rglob('*.csv')) == [csv_path]
+            assert rows[1][0] == expected
+            assert rows[1][3] == ('да' if best else '')
     else:
         assert not list(tmp_path.rglob('*.csv'))
         assert result.output_csv is None
     xmp = image.with_suffix('.xmp')
-    assert xmp.exists() == (people or best)
-    if people or best:
+    assert xmp.exists() == (people or (best and not provisional))
+    if xmp.exists():
         tree = ET.parse(xmp).getroot()
-        assert values(xmp, DC_NS, 'subject') == ([expected] if people else [])
+        assert values(xmp, DC_NS, 'subject') == (([expected, 'Проверить лица (ChildFaceFinder)'] if provisional else [expected]) if people else [])
         label = tree.find(f'.//{{{XMP_NS}}}Label')
-        assert (label.text if label is not None else '') == ('MyRed' if best else '')
+        assert (label.text if label is not None else '') == ('MyRed' if best and not provisional else '')
         assert 'ChildFaceFinder|Best' not in values(xmp, LR_NS, 'hierarchicalSubject')
     if output == 'folders':
-        assert (dest/expected/image.name).read_bytes() == b'original'
-        assert (dest/expected/xmp.name).exists() == (people or best)
-        assert result.file_copies == 1
+        if provisional:
+            assert result.file_copies == 0
+            assert not list(dest.rglob('*.CR2'))
+        else:
+            assert (dest/expected/image.name).read_bytes() == b'original'
+            assert (dest/expected/xmp.name).exists() == (people or best)
+            assert result.file_copies == 1
 
 
 def test_people_replacement_preserves_label_rating_and_camera_raw(tmp_path):

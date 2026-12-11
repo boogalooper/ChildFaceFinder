@@ -88,7 +88,7 @@ def test_context_reference_mode_with_unrelated_detections(tmp_path, change, acce
     assert (id(unknown) in contextual) == accepted
 
 
-def test_reference_run_refinement_precedes_quality_and_xmp(engine_module, monkeypatch, tmp_path):
+def test_reference_run_ambiguous_refinement_is_not_selected(engine_module, monkeypatch, tmp_path):
     e = engine_module
     photo = tmp_path/'IMG_0001.CR2'; photo.write_bytes(b'original')
     refs = reference_set({'A': [-36.87, 39], 'B': [38]})
@@ -103,12 +103,13 @@ def test_reference_run_refinement_precedes_quality_and_xmp(engine_module, monkey
     monkeypatch.setattr(e,'cleanup_stale_temp_dirs',lambda:([],[]))
     out = tmp_path/'result.csv'
     result=runner.run(tmp_path,tmp_path,out)
-    assert result.identified_faces == 1 and result.matched_pairs == 0 and result.rejected_pairs == 1
-    assert result.review_rows == 0
-    assert photo.with_suffix('.xmp').exists()
-    with result.rejected_csv.open(encoding='utf-8-sig') as file:
+    assert result.identified_faces == 0 and result.matched_pairs == 0 and result.rejected_pairs == 0
+    assert result.review_rows == 1
+    assert not photo.with_suffix('.xmp').exists()
+    with result.review_csv.open(encoding='utf-8-sig') as file:
         row=list(csv.reader(file,delimiter=';'))[1]
-        assert row[0]=='A' and row[-1]=='reference-refinement'
+        assert 'нет однозначного подтверждения исходным эталоном' in row[6]
+    assert any('Финальная проверка исходных эталонов: исключено=1' in x for x in logs)
     assert any('галереи=+1' in x for x in logs)
     assert any('Время этапа — Декодирование и нейросетевой анализ' in x for x in logs)
     assert any('Время обработки:' in x for x in logs)
