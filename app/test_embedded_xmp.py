@@ -132,3 +132,14 @@ def test_changed_source_not_overwritten(tmp_path):
         embedded_xmp.write(path,b'<invalid/>',digest)
     assert path.read_bytes()==newer
     assert list(tmp_path.iterdir())==[path]
+
+
+def test_real_embedded_repeated_metadata_is_not_rewritten(tmp_path):
+    path=tmp_path/'photo.jpg'; Image.new('RGB',(32,24),(12,60,110)).save(path)
+    writer=XmpMetadataWriter(); kwargs=dict(sync_people=True,sync_labels=True,legacy_best=False)
+    first=writer.export({path:{'Анна','Иван'}},{path},**kwargs)
+    assert first.written_files==1 and first.failed_files==0
+    before=path.read_bytes(); stamp=path.stat().st_mtime_ns
+    second=writer.export({path:{'Иван','Анна'}},{path},**kwargs)
+    assert second.unchanged_files==1 and second.written_files==0 and second.failed_files==0
+    assert path.read_bytes()==before and path.stat().st_mtime_ns==stamp

@@ -516,6 +516,9 @@ try {
     Write-Host '[6/7] Downloading/verifying InsightFace antelopev2...'
     Invoke-Native -FilePath $PythonExe -Arguments @((Join-Path $AppDir 'model_setup.py'))
 
+    try { & (Join-Path $PSScriptRoot 'public_model.ps1') }
+    catch { Write-Warning ("Optional public FBP model unavailable: " + $_.Exception.Message) }
+
     Write-Host '[7/7] Running GPU/model smoke test...'
     Invoke-Native -FilePath $PythonExe -Arguments @((Join-Path $AppDir 'smoke_gpu.py'))
 

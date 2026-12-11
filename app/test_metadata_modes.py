@@ -19,7 +19,7 @@ def test_both_metadata_modes_include_quality_rejected_faces(tmp_path, scenario, 
         sidecar.unlink(missing_ok=True)
         runner = engine.ChildFaceFinder(engine.Settings())
         runner.cancel_event = threading.Event()
-        runner.engine = NS(initialize=lambda: None)
+        runner.engine.initialize = lambda: None
         runner.settings = NS(write_xmp_tags=True, recursive=False, verbose_diagnostics=False,
                              match_threshold=.4, ambiguity_margin=.04, detector_threshold=.4,
                              min_face_px=45, blur_threshold=45,

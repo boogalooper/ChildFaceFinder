@@ -1,29 +1,38 @@
 from __future__ import annotations
 
 import copy
+import gc
 from stage_progress import track
 import csv
 import math
 import os
 import re
 import threading
+from time import perf_counter
 import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
 import cv2
 import numpy as np
 
-from image_loader import cleanup_stale_temp_dirs, decode_image, iter_candidate_files, make_system_temp_dir
-from model_setup import INSIGHTFACE_ROOT, MODEL_NAME, ensure_antelopev2
+from image_loader import cleanup_stale_temp_dirs, decode_image, make_system_temp_dir
+from candidate_files import iter_candidate_files
+from model_setup import INSIGHTFACE_ROOT, MODEL_NAME, MODEL_DIR, ensure_antelopev2
+from analysis_cache import AnalysisCache, cache_path, file_stamp, pixel_hash, signature
 from metadata_writer import XmpMetadataWriter
 from runtime_safety import atomic_path, guarded_run
 from workflow import WorkflowOptions
 from file_output import export_people
-from identity_catalog import assign_identities, recognition_issues, unique_photo_matches
+from identity_catalog import assign_identities, recognition_issues, unique_photo_matches, resolve_reference_conflicts
+from identity_refinement import refine_reference_matches, missing_face_candidates
+from preference_model import PreferenceModel, PreferenceError
+from preference_path import resolve_personal_path
+from search_profiles import SEARCH_MODES, search_limits, search_candidate_slack
+from gpu_memory import GpuBudget, GpuExecutionError, is_cuda_error, is_memory_error
 from series_selector import BestFrameCandidate, select_best_series_frames
 
 cv2.setNumThreads(1)
@@ -91,6 +100,13 @@ class Settings:
 
     reference_min_det_score: float = 0.45
     reference_consistency_warn: float = 0.55
+    preference_path: str = ""
+    preference_mode: str = "public"
+    cache_max_mib: int = 512
+    cache_days: int = 30
+    search_depth: str = "standard"
+    gpu_memory_safe_mode: bool = True
+    gpu_memory_budget_gib: int = 8
 
 
 @dataclass(slots=True)
@@ -114,6 +130,8 @@ class FaceRecord:
     eye_right: float | None = None
     pose: tuple[float, float, float] | None = None
     source: str = "full"
+    preference_score: float | None = None
+    analysis_skipped: bool = False  # geometry retained; no embedding/quality inference
 
 
 @dataclass(slots=True)
@@ -124,6 +142,9 @@ class ImageAnalysis:
     full_detected: int = 0
     tile_detected: int = 0
     tiles_used: int = 0
+    image_size: tuple[int, int] | None = None
+    cacheable: bool = True
+    source_stamp: str | None = None  # runtime only, not serialized
 
 
 @dataclass(slots=True)
@@ -482,14 +503,22 @@ def _nms_records(records: list[FaceRecord | FaceCandidate], threshold: float) ->
 class FaceEngine:
     def __init__(self, settings: Settings, log: Callable[[str], None] | None = None, check_cancel=None):
         self.settings = settings
+        self.discovery_mode = getattr(settings.workflow, "scenario", None) == "discover"
         self.log = log or (lambda _: None)
-        self.check_cancel = check_cancel or (lambda: None)
+        self._cancel_callback = check_cancel or (lambda: None)
         self.analyzer = None
         self.detector = None
         self.recognition_model = None
         self.landmark_models: list[object] = []
         self.provider = ""
+        self.preference_model = None
         self._thread_state = threading.local()
+        self.gpu_budget = None
+
+    def check_cancel(self):
+        self._cancel_callback()
+        if self.gpu_budget is not None:
+            self.gpu_budget.check_failure()
 
     def initialize(self) -> None:
         self.log("Проверка модели antelopev2...")
@@ -513,8 +542,15 @@ class FaceEngine:
                 f"Доступные провайдеры: {available}"
             )
 
-        providers = ["CUDAExecutionProvider"] if has_cuda else ["CPUExecutionProvider"]
-        self.provider = providers[0]
+        self.provider = "CUDAExecutionProvider" if has_cuda else "CPUExecutionProvider"
+        self.gpu_budget = (GpuBudget(self.settings.inference_workers, self.settings.gpu_memory_budget_gib,
+                                     self.settings.gpu_memory_safe_mode, self.log, self.check_cancel) if has_cuda else None)
+        # Classify the model pack on CPU first in safe mode, then initialize each
+        # known session on CUDA with its own limit. No second GPU model set.
+        if has_cuda:
+            self.gpu_budget.current_batch(self.settings.recognition_batch_size)
+        protected = has_cuda and self.gpu_budget.enabled
+        providers = ["CPUExecutionProvider"] if protected or not has_cuda else self.gpu_budget.providers()
         self.log(f"ONNX Runtime: {self.provider}")
 
         from insightface.app import FaceAnalysis
@@ -526,6 +562,13 @@ class FaceEngine:
             allowed_modules=allowed,
             providers=providers,
         )
+        if protected:
+            for role, model in self.analyzer.models.items():
+                session = model.session
+                session.set_providers(self.gpu_budget.providers(role))
+                if "CUDAExecutionProvider" not in session.get_providers():
+                    raise GpuExecutionError(f"Модель {role} не запустилась на CUDA")
+                session.disable_fallback()
         # SCRFD запускается с более низким внутренним rescue-порогом. Обычный
         # пользовательский detector_threshold применяется уже к кандидатам.
         # Это позволяет сохранить слабые маленькие лица без второго прохода GPU.
@@ -561,6 +604,37 @@ class FaceEngine:
         # В рабочем цикле FaceAnalysis.get() больше не используется на тайлах.
         self.analyzer.get(dummy)
         self.log("Модели готовы: detection -> NMS -> batch recognition -> landmarks.")
+
+    def worker_count(self):
+        return self.gpu_budget.capacity if self.gpu_budget is not None else self.settings.inference_workers
+
+    def run_inference(self, fn):
+        return self.gpu_budget.run(fn) if self.gpu_budget is not None else fn()
+
+    def release_models(self):
+        # Called only after all inference executors have joined.
+        analyzer, self.analyzer = self.analyzer, None
+        loaded = analyzer is not None or self.detector is not None or self.recognition_model is not None
+        if loaded and self.gpu_budget is not None:
+            self.gpu_budget.report('перед освобождением моделей')
+        self.detector = self.recognition_model = None
+        self.landmark_models.clear()
+        self._thread_state = threading.local()
+        if analyzer is not None:
+            analyzer.det_model = None
+            analyzer.models.clear()
+        del analyzer
+        if loaded:
+            gc.collect()
+            self.log("Модели InsightFace освобождены.")
+            if self.gpu_budget is not None:
+                self.gpu_budget.report('после освобождения моделей')
+
+    def close(self):
+        self.release_models()
+        self.preference_model = None
+        self.gpu_budget = None
+        gc.collect()
 
     def _get_thread_detector(self):
         if self.detector is None:
@@ -840,20 +914,36 @@ class FaceEngine:
         batch_size = max(1, int(self.settings.recognition_batch_size))
         try:
             embeddings: list[np.ndarray] = []
-            for start in range(0, len(crops), batch_size):
+            start = 0
+            while start < len(crops):
                 self.check_cancel()
+                budget = self.gpu_budget
+                if budget is not None:
+                    batch_size = budget.current_batch(self.settings.recognition_batch_size)
                 chunk = crops[start:start + batch_size]
-                features = np.asarray(self.recognition_model.get_feat(chunk), dtype=np.float32)
+                try:
+                    features = np.asarray(self.recognition_model.get_feat(chunk), dtype=np.float32)
+                except Exception as exc:
+                    if budget is None or not budget.enabled or not is_memory_error(exc) or len(chunk) <= 1:
+                        raise
+                    batch_size = max(1, min(batch_size, len(chunk)) // 2)
+                    budget.reduce_batch(batch_size, exc)
+                    continue
                 if features.ndim == 1:
                     features = features.reshape(1, -1)
+                if len(features) != len(chunk):
+                    raise RuntimeError("ArcFace вернул неверное число embeddings в батче")
                 embeddings.extend(features)
+                start += len(chunk)
             if len(embeddings) != len(faces):
                 raise RuntimeError("ArcFace вернул неверное число embeddings")
             for face, embedding in zip(faces, embeddings):
                 face.embedding = np.asarray(embedding, dtype=np.float32).reshape(-1)
-        except CancelledError:
+        except (CancelledError, GpuExecutionError):
             raise
         except Exception as batch_error:
+            if self.gpu_budget is not None and is_cuda_error(batch_error):
+                raise
             self.log(f"Batch ArcFace недоступен ({batch_error}); fallback на одиночный режим")
             for face in faces:
                 self.check_cancel()
@@ -879,6 +969,28 @@ class FaceEngine:
             except Exception as exc:
                 self.log(f"Лицо {candidate.source} пропущено: {exc}")
         return records
+
+    def redetect_face(self, image: np.ndarray, bbox) -> FaceRecord | None:
+        """Detect on a local crop; compute all metrics in full-frame coordinates."""
+        h, w = image.shape[:2]
+        x1, y1, x2, y2 = bbox
+        pad_x = max(20, int((x2 - x1) * .85))
+        pad_y = max(20, int((y2 - y1) * .85))
+        left, top = max(0, x1 - pad_x), max(0, y1 - pad_y)
+        right, bottom = min(w, x2 + pad_x), min(h, y2 + pad_y)
+        if right <= left or bottom <= top:
+            return None
+        self.check_cancel()
+        found = self._detect_candidates(image[top:bottom, left:right], "local-retry", w, h,
+                                        xoff=left, yoff=top, reject_internal_tile_edges=True)
+        found = _nms_records(found, self.settings.nms_iou_threshold)
+        candidates = [c for c in found if _bbox_iou(c.bbox, bbox) >= .5]
+        if len(candidates) != 1 or candidates[0].det_score < max(.40, self.settings.detector_threshold):
+            return None
+        records = self._analyze_candidates(image, candidates)
+        if len(records) != 1:
+            raise RuntimeError("Неполный анализ локальной детекции")
+        return records[0]
 
     def analyze_reference(self, image: np.ndarray, path: Path) -> ImageAnalysis:
         h, w = image.shape[:2]
@@ -935,6 +1047,21 @@ class FaceEngine:
                 )
         return candidates, tiles_used
 
+    def _prefilter_reason(self, candidate):
+        if self.settings.search_depth != 'maximum':
+            return None
+        x1, y1, x2, y2 = candidate.bbox
+        if min(x2-x1, y2-y1) < max(24, self.settings.min_face_px * .5):
+            return 'size'
+        if self.discovery_mode and candidate.det_score < .25:
+            return 'confidence'
+        return None
+
+    @staticmethod
+    def _geometry_only(candidate):
+        return FaceRecord(np.empty(0, dtype=np.float32), candidate.bbox, candidate.raw_bbox,
+                          candidate.det_score, source=candidate.source, analysis_skipped=True)
+
     def analyze(self, image: np.ndarray, path: Path) -> ImageAnalysis:
         h, w = image.shape[:2]
         full_candidates = self._detect_candidates(image, "full", w, h)
@@ -951,13 +1078,28 @@ class FaceEngine:
         )
         candidates = strong + weak[: max(0, int(self.settings.rescue_max_candidates))]
         candidates.sort(key=lambda c: (c.bbox[1], c.bbox[0]))
-        records = self._analyze_candidates(image, candidates)
+        eligible, geometry = [], []
+        for c in candidates:
+            if self._prefilter_reason(c):
+                geometry.append(self._geometry_only(c))
+            else:
+                eligible.append(c)
+        records = self._analyze_candidates(image, eligible)
+        if self.preference_model is not None:
+            try:
+                self.preference_model.score_records(image, records)
+            except Exception as exc:
+                raise PreferenceError(f"Ошибка модели оценки на {path.name}: {exc}") from exc
+        records.extend(geometry)
+        records.sort(key=lambda c: (c.bbox[1], c.bbox[0]))
         return ImageAnalysis(
             path=path,
             faces=records,
             full_detected=len(full_candidates),
             tile_detected=len(tile_candidates),
             tiles_used=tiles_used,
+            image_size=(w, h),
+            cacheable=len(records) == len(candidates),
         )
 
 class ChildFaceFinder:
@@ -980,62 +1122,130 @@ class ChildFaceFinder:
         if self.cancel_event.is_set():
             raise CancelledError("Обработка отменена; ранее записанные результаты сохранены")
 
-    def _pipeline(self, paths: list[Path], temp_dir: Path, references: bool = False) -> Iterable[ImageAnalysis]:
+    def _pipeline(self, paths: list[Path], temp_dir: Path, references: bool = False, *, cache_only=False) -> Iterable[ImageAnalysis]:
         if not paths:
             return
         if self.settings.decode_workers < 1 or self.settings.inference_workers < 1:
             raise ValueError("Число рабочих потоков должно быть положительным")
-        limit = max(2, self.settings.inference_workers * 2)
+        cache = None
+        legacy_key = None
+        try:
+            key = signature(self.settings, self.engine, references, MODEL_DIR)
+            if key:
+                if not references and self.settings.search_depth == 'maximum':
+                    legacy_key = key
+                    key += ':prefilter-v1-' + ('discover' if self.engine.discovery_mode else 'references')
+                self.log(f"Кэш анализа ({'эталоны' if references else 'съёмка'}): {cache_path()}; "
+                         f"профиль={self.settings.search_depth}; ключ={key[:16]}")
+                cache = AnalysisCache(cache_path(), key, self.log, self.settings.cache_max_mib * 1048576, self.settings.cache_days)
+                if cache.db is not None:
+                    count = cache.db.execute('SELECT count(*) FROM analyses WHERE signature=?', (key,)).fetchone()[0]
+                    self.log(f'Кэш анализа: записей с этим ключом={count}')
+                    if legacy_key:
+                        old_count = cache.db.execute('SELECT count(*) FROM analyses WHERE signature=?', (legacy_key,)).fetchone()[0]
+                        self.log(f'Кэш максимального режима: вариант={key.split(":")[-1]}; совместимых полных записей={old_count}')
+        except Exception as exc:
+            self.log(f"Кэш анализа недоступен: {exc}")
+        def get_cached(path, stamp, pixels):
+            if cache is None:
+                return None
+            value = cache.get(path, stamp, pixels, ImageAnalysis, FaceRecord)
+            if value is None and legacy_key:
+                current = cache.key
+                # The reference-search variant contains all observations
+                # needed for discovery; the converse is not true.
+                compatible = ([legacy_key + ':prefilter-v1-references']
+                              if self.engine.discovery_mode else []) + [legacy_key]
+                try:
+                    for old_key in compatible:
+                        cache.key = old_key
+                        value = cache.get(path, stamp, pixels, ImageAnalysis, FaceRecord)
+                        if value is not None:
+                            break
+                finally:
+                    cache.key = current
+            if value is not None and legacy_key:
+                # Old full records can be projected to the optimized format
+                # without inference. Do not modify the legacy cache entry.
+                value.faces = [self.engine._geometry_only(f) if not f.analysis_skipped
+                               and self.engine._prefilter_reason(f) else f for f in value.faces]
+            return value
+        workers = self.engine.worker_count()
+        limit = max(2, workers * 2)
         remaining = iter(enumerate(paths))
         pending = {}
         def infer(image, path):
             self._check_cancel()
-            return self.engine.analyze_reference(image, path) if references else self.engine.analyze(image, path)
-        # Futures report failures directly; no missing queue item can block a consumer.
-        with ThreadPoolExecutor(max_workers=self.settings.decode_workers, thread_name_prefix="cff-decode") as decoders, \
-             ThreadPoolExecutor(max_workers=self.settings.inference_workers, thread_name_prefix="cff-infer") as inference:
-            def fill():
-                while len(pending) < limit:
-                    self._check_cancel()
-                    item = next(remaining, None)
-                    if item is None:
-                        return
-                    index, path = item
-                    pending[decoders.submit(decode_image, path, temp_dir)] = (index, path, False)
-            try:
-                fill()
-                while pending:
-                    self._check_cancel()
-                    done = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED).done
-                    for future in sorted(done, key=lambda f: pending[f][0]):
-                        index, path, analyzed = pending.pop(future)
+            return self.engine.run_inference(lambda: self.engine.analyze_reference(image, path)
+                                             if references else self.engine.analyze(image, path))
+        # Cache access is confined to the consumer thread. No DB connections in workers.
+        try:
+            with ThreadPoolExecutor(max_workers=self.settings.decode_workers, thread_name_prefix="cff-decode") as decoders, \
+                 ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cff-infer") as inference:
+                def fill():
+                    while len(pending) < limit:
                         self._check_cancel()
-                        try:
+                        item = next(remaining, None)
+                        if item is None:
+                            return
+                        index, path = item
+                        stamp = file_stamp(path)
+                        cached = get_cached(path, stamp, None)
+                        if cached is not None and file_stamp(path) == stamp:
+                            cached.source_stamp = stamp
+                            yield cached
+                            continue
+                        if cache_only:
+                            continue
+                        pending[decoders.submit(decode_image, path, temp_dir)] = (index, path, False, stamp, None)
+                try:
+                    yield from fill()
+                    while pending:
+                        self._check_cancel()
+                        done = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED).done
+                        for future in sorted(done, key=lambda f: pending[f][0]):
+                            index, path, analyzed, stamp, pixels = pending.pop(future)
+                            self._check_cancel()
                             try:
-                                value = future.result()
-                            except (SystemExit, KeyboardInterrupt) as exc:
-                                raise RuntimeError(f"Рабочий поток аварийно завершился: {type(exc).__name__}: {exc}") from exc
-                            if analyzed:
-                                if not isinstance(value, ImageAnalysis):
-                                    raise RuntimeError("Модель вернула некорректный результат анализа")
-                                yield value
-                            else:
-                                if not isinstance(value, np.ndarray) or value.ndim != 3 or value.shape[2] != 3 or not value.size:
-                                    raise ValueError("Декодер вернул пустое или некорректное изображение")
-                                pending[inference.submit(infer, value, path)] = (index, path, True)
-                        except CancelledError:
-                            raise
-                        except Exception as exc:
-                            yield ImageAnalysis(path=path, faces=[], error=str(exc))
-                        finally:
-                            # A completed decoding Future owns its image until released.
-                            value = None
-                    done.clear()
-                    future = None
-                    fill()
-            finally:
-                for future in pending:
-                    future.cancel()
+                                try:
+                                    value = future.result()
+                                except (SystemExit, KeyboardInterrupt) as exc:
+                                    raise RuntimeError(f"Рабочий поток аварийно завершился: {type(exc).__name__}: {exc}") from exc
+                                if analyzed:
+                                    if not isinstance(value, ImageAnalysis):
+                                        raise RuntimeError("Модель вернула некорректный результат анализа")
+                                    value.source_stamp = stamp
+                                    if cache and stamp is not None and file_stamp(path) == stamp:
+                                        cache.put(path, stamp, pixels, value)
+                                    yield value
+                                else:
+                                    if not isinstance(value, np.ndarray) or value.ndim != 3 or value.shape[2] != 3 or not value.size:
+                                        raise ValueError("Декодер вернул пустое или некорректное изображение")
+                                    pixels = pixel_hash(value) if cache and cache.db is not None else None
+                                    cached = (get_cached(path, stamp, pixels)
+                                              if cache and pixels is not None and stamp is not None and file_stamp(path) == stamp else None)
+                                    if cached is not None:
+                                        cached.source_stamp = stamp
+                                        yield cached
+                                    else:
+                                        if cache:
+                                            cache.misses += 1
+                                        pending[inference.submit(infer, value, path)] = (index, path, True, stamp, pixels)
+                            except (CancelledError, PreferenceError, GpuExecutionError):
+                                raise
+                            except Exception as exc:
+                                yield ImageAnalysis(path=path, faces=[], error=str(exc))
+                            finally:
+                                value = None
+                        done.clear()
+                        future = None
+                        yield from fill()
+                finally:
+                    for future in pending:
+                        future.cancel()
+        finally:
+            if cache:
+                cache.close()
 
     def _build_references(self, folder: Path, temp_dir: Path) -> ReferenceSet:
         # Эталонная папка всегда сканируется рекурсивно: поза/тип кадра может
@@ -1152,6 +1362,472 @@ class ChildFaceFinder:
             return None, best_id, best_dist, second_id, second_dist, "слишком близкая вторая цель"
         return best_id, best_id, best_dist, second_id, second_dist, None
 
+    def _preserve_base_observations(self, deep, baseline, references):
+        """Use independent, strict full-frame observations only when the deeper
+        pass did not confirm them. Never override a recognized competing ID."""
+        if (baseline.error or not baseline.cacheable or not deep.cacheable
+                or deep.image_size != baseline.image_size
+                or not deep.source_stamp or deep.source_stamp != baseline.source_stamp
+                or file_stamp(deep.path) != deep.source_stamp):
+            return 0, 0, 0
+        threshold = self.settings.match_threshold
+        margin = self.settings.ambiguity_margin
+        strict = min(.34, max(.0, threshold - max(.06, margin)))
+        def observation(face, anchor=False):
+            if recognition_issues(face, anchor=anchor, min_face_px=self.settings.min_face_px,
+                                  blur_threshold=self.settings.blur_threshold):
+                return (None, '', float('inf'), None, None, 'недостаточная уверенность')
+            return self._match_face(face, references)
+        base = [(f, observation(f, anchor=True)) for f in baseline.faces if f.source == 'full']
+        base = [(f, info) for f, info in unique_photo_matches(base, margin)
+                if info[0] is not None and info[2] <= strict]
+        if not base:
+            return 0, 0, 0
+        current = [observation(f) for f in deep.faces]
+        replaced = added = conflicts = 0
+        for f, info in sorted(base, key=lambda row: (row[1][2], row[0].bbox)):
+            self._check_cancel()
+            if any(row[0] == info[0] for row in current):
+                continue
+            overlapping = [i for i, other in enumerate(deep.faces) if _bbox_iou(f.bbox, other.bbox) > .15]
+            # Never introduce a duplicate, even if a different box has a close
+            # unresolved observation of the same target.
+            if any(i not in overlapping and row[1] == info[0] and row[2] <= threshold
+                   for i, row in enumerate(current)):
+                conflicts += 1
+                continue
+            if overlapping:
+                if len(overlapping) != 1:
+                    conflicts += 1
+                    continue
+                index = overlapping[0]
+                other = deep.faces[index]
+                row = current[index]
+                if (other.analysis_skipped or _bbox_iou(f.bbox, other.bbox) < .50 or row[0] is not None
+                        or (row[1] not in ('', info[0]) and row[2] <= threshold)):
+                    conflicts += 1
+                    continue
+                # Overlapping, valid but radically different vectors are not
+                # interchangeable observations in a crowd.
+                if (np.isfinite(other.embedding).all() and np.linalg.norm(other.embedding) > 1e-8
+                        and float(1 - np.dot(_l2_normalize(f.embedding), _l2_normalize(other.embedding))) > .60):
+                    conflicts += 1
+                    continue
+                # No weakening of technical quality selection by substitution.
+                deep.faces[index] = replace(f, source='base-preserved',
+                    quality_reasons=list(dict.fromkeys(other.quality_reasons + f.quality_reasons)))
+                current[index] = info
+                replaced += 1
+            else:
+                # Avoid nesting an additional rectangle in an existing one.
+                def contains_center(a, b):
+                    x, y = (a[0]+a[2])/2, (a[1]+a[3])/2
+                    return b[0] <= x <= b[2] and b[1] <= y <= b[3]
+                if any(contains_center(f.bbox, other.bbox) or contains_center(other.bbox, f.bbox)
+                       for other in deep.faces):
+                    conflicts += 1
+                    continue
+                deep.faces.append(replace(f, source='base-preserved'))
+                current.append(info)
+                added += 1
+        return replaced, added, conflicts
+
+    def _preserve_primary_pass(self, analyses, references, temp_dir):
+        # The primary profile is the same as fast/standard. The shared engine
+        # sessions survive; only the detector wrappers/selection settings change.
+        original = self.settings
+        primary = dict(SEARCH_MODES['Стандартный'])
+        primary['rescue_detector_threshold'] = min(original.detector_threshold, primary['rescue_detector_threshold'])
+        by_path = {a.path: a for a in analyses}
+        totals = [0, 0, 0]
+        skipped = 0
+        self.log('Базовый проход: только готовые наблюдения стандартного режима из кэша.')
+        checked = 0
+        self.settings = self.engine.settings = replace(original, **primary)
+        stream = None
+        try:
+            stream = iter(self._pipeline(list(by_path), temp_dir, cache_only=True))
+            for i, baseline in enumerate(stream, 1):
+                self._check_cancel()
+                checked += 1
+                self.progress(i, len(by_path), f'Проверка базовых наблюдений: {baseline.path.name}')
+                if baseline.error:
+                    skipped += 1
+                    continue
+                values = self._preserve_base_observations(by_path[baseline.path], baseline, references)
+                totals = [a+b for a,b in zip(totals, values)]
+                if any(values) and original.verbose_diagnostics:
+                    self.log(f'{baseline.path.name}: базовый проход; заменено={values[0]}; добавлено={values[1]}; конфликты={values[2]}')
+        finally:
+            try:
+                if hasattr(stream, 'close'):
+                    stream.close()
+            finally:
+                self.settings = self.engine.settings = original
+        self.log(f'Базовый проход: заменено наблюдений={totals[0]}; добавлено={totals[1]}; '
+                 f'конфликтов пропущено={totals[2]}; ошибок базового анализа={skipped}; '
+                 f'из кэша={checked}; нет актуальной записи={len(by_path)-checked}')
+        return totals
+
+    def _local_observations(self, jobs, temp_dir, rejected, *, score=False):
+        """Bounded per-photo batches. Only the consumer touches SQLite or
+        accepts identities; worker threads produce independent model observations."""
+        if not jobs:
+            return
+        from itertools import islice
+        cache = None
+        try:
+            key = signature(self.settings, self.engine, False, MODEL_DIR)
+            if key:
+                local_key = key + (':missing-v1' if score else ':local-v1')
+                cache = AnalysisCache(cache_path(), local_key, self.log,
+                                      self.settings.cache_max_mib * 1048576, self.settings.cache_days)
+        except Exception as exc:
+            self.log(f'Кэш локальной детекции недоступен: {exc}')
+        workers = max(1, min(4, self.engine.worker_count()))
+        def load(path):
+            self._check_cancel()
+            image = decode_image(path, temp_dir)
+            return image, pixel_hash(image) if cache else None
+        def infer(image, group, indices):
+            result = []
+            for i in indices:
+                self._check_cancel()
+                try:
+                    new = self.engine.run_inference(lambda: self.engine.redetect_face(image, group[i][1]))
+                    if score and new is not None and self.engine.preference_model is not None:
+                        self.engine.preference_model.score_records(image, [new])
+                    result.append((i, new, None))
+                except (CancelledError, GpuExecutionError):
+                    raise
+                except Exception as exc:
+                    result.append((i, None, str(exc)))
+            return result
+        def lookup(path, stamp, bbox, pixels=None):
+            if not cache:
+                return None
+            cache.key = local_key + ':' + ','.join(map(str, bbox))
+            return cache.get(path, stamp, pixels, ImageAnalysis, FaceRecord)
+        try:
+            remaining = iter(jobs.items())
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='cff-local') as executor:
+                while batch := list(islice(remaining, workers)):
+                    pending = []
+                    for path, group in batch:
+                        self._check_cancel()
+                        a = group[0][0]
+                        stamp = file_stamp(path)
+                        if a.source_stamp is not None and stamp != a.source_stamp:
+                            rejected['файл изменился после анализа'] += len(group)
+                            continue
+                        cached = [lookup(path, stamp, row[1]) for row in group]
+                        future = executor.submit(load, path) if any(v is None for v in cached) else None
+                        pending.append((path, group, stamp, cached, future))
+                    prepared = []
+                    for path, group, stamp, cached, future in pending:
+                        self._check_cancel()
+                        pixels = None
+                        error = None
+                        task = None
+                        if future is not None:
+                            try:
+                                image, pixels = future.result()
+                                if file_stamp(path) != stamp or group[0][0].image_size != (image.shape[1], image.shape[0]):
+                                    rejected['файл изменился при чтении'] += len(group)
+                                    continue
+                                for i, row in enumerate(group):
+                                    if cached[i] is None and pixels is not None:
+                                        cached[i] = lookup(path, stamp, row[1], pixels)
+                                indices = [i for i, value in enumerate(cached) if value is None]
+                                if indices:
+                                    task = executor.submit(infer, image, group, indices)
+                                    if cache:
+                                        cache.misses += len(indices)
+                            except CancelledError:
+                                raise
+                            except Exception as exc:
+                                error = 'ошибка чтения'
+                                self.log(f'{path.name}: локальная детекция пропущена: {exc}')
+                        observations = [(v.faces[0] if v.faces else None, None) if v is not None
+                                        else (None, error) for v in cached]
+                        prepared.append((path, group, stamp, pixels, observations, task))
+                    for path, group, stamp, pixels, observations, task in prepared:
+                        self._check_cancel()
+                        if task is not None:
+                            for i, new, error in task.result():
+                                if error is not None:
+                                    self.log(f'{path.name}: ошибка локальной детекции: {error}')
+                                    observations[i] = (None, 'ошибка детекции')
+                                else:
+                                    observations[i] = (new, None)
+                                    if cache and file_stamp(path) == stamp:
+                                        cache.key = local_key + ':' + ','.join(map(str, group[i][1]))
+                                        cache.put(path, stamp, pixels, ImageAnalysis(path, [new] if new is not None else [],
+                                                                                     image_size=group[0][0].image_size))
+                        if file_stamp(path) != stamp:
+                            rejected['файл изменился при уточнении'] += len(group)
+                            continue
+                        yield path, group, stamp, observations
+                    # Futures retain their image until released. Never keep more
+                    # than this bounded batch of decoded photos.
+                    pending.clear()
+                    prepared.clear()
+                    future = task = image = None
+        finally:
+            if cache:
+                cache.close(report=False)
+                self.log(f'Кэш {"пропущенных лиц" if score else "локальной детекции"}: по файлу={cache.hits}; '
+                         f'по пикселям={cache.pixel_hits}; новый анализ={cache.misses}; сохранено={cache.saved}; ошибок={cache.errors}')
+
+    def _retry_reference_faces(self, analyses, details, references, expanded_references, temp_dir):
+        """One bounded local retry for existing, plausible unresolved detections.
+
+        The old embedding only proposes work. A new detection and new embedding
+        must independently pass the original identity gates. No anchors are added.
+        """
+        if getattr(self.engine, 'detector', None) is None:
+            return {}
+        threshold = self.settings.match_threshold
+        margin = max(1e-6, self.settings.ambiguity_margin)
+        slack = search_candidate_slack(getattr(self.settings, "search_depth", "standard"))
+        candidates = []
+        reasons = defaultdict(int)
+        for a in analyses:
+            self._check_cancel()
+            occupied = {details[id(f)][0] for f in a.faces if details[id(f)][0] is not None}
+            for f in a.faces:
+                if details[id(f)][0] is not None:
+                    continue
+                if min(f.bbox[2]-f.bbox[0], f.bbox[3]-f.bbox[1]) < max(24, self.settings.min_face_px * .5):
+                    reasons['малый размер'] += 1
+                    continue
+                if not np.isfinite(f.embedding).all() or np.linalg.norm(f.embedding) < 1e-8:
+                    reasons['embedding'] += 1
+                    continue
+                _person, name, dist, _second, second_dist, _problem = self._match_face(f, references)
+                if not name or not np.isfinite(dist) or dist > min(1., threshold + slack):
+                    reasons['далёкое совпадение'] += 1
+                    continue
+                if second_dist is not None and second_dist - dist < margin:
+                    reasons['конкурент'] += 1
+                    continue
+                if name in occupied:
+                    reasons['ID уже в кадре'] += 1
+                    continue
+                candidates.append((dist, str(a.path).casefold(), f.bbox, a, f, name))
+        # Prefer the most promising faces; deterministic ordering and a hard
+        # bound prevent a crowd scene from launching thousands of extra calls.
+        candidates.sort(key=lambda c: c[:3])
+        selected = defaultdict(list)
+        max_total, max_per_photo, _, _ = search_limits(getattr(self.settings, "search_depth", "standard"), len(analyses))
+        count = 0
+        for dist, _, _, a, f, name in candidates:
+            if count >= max_total:
+                break
+            if len(selected[a.path]) >= max_per_photo:
+                continue
+            selected[a.path].append((a, f, name, dist))
+            count += 1
+        self.log(f'Локальная детекция: перспективных={len(candidates)}; выбрано={count}; '
+                 f'кадров={len(selected)}; лимит={max_total}/{max_per_photo} на кадр; '
+                 + '; '.join(f'{k}={v}' for k,v in sorted(reasons.items())))
+        restored = {}
+        attempts = 0
+        rejected = defaultdict(int)
+        jobs = {p: [(a, f.bbox, (f, name, dist)) for a, f, name, dist in group]
+                for p, group in selected.items()}
+        for path, group, stamp, observations in self._local_observations(jobs, temp_dir, rejected):
+            a = group[0][0]
+            proposals = defaultdict(list)
+            for (_, _, (f, name, old_distance)), (new, error) in zip(group, observations):
+                self._check_cancel()
+                attempts += 1
+                self.progress(attempts, count, f'Локальная детекция: {path.name}')
+                if error:
+                    rejected[error] += 1
+                    continue
+                if new is None:
+                    rejected['нет уверенной детекции'] += 1
+                    continue
+                if any(other is not f and _bbox_iou(new.bbox, other.bbox) >= .35 for other in a.faces):
+                    rejected['перекрытие другого лица'] += 1
+                    continue
+                if recognition_issues(new, min_face_px=self.settings.min_face_px, blur_threshold=self.settings.blur_threshold):
+                    rejected['качество распознавания'] += 1
+                    continue
+                info = self._match_face(new, references)
+                expanded = self._match_face(new, expanded_references)
+                if info[0] != name or expanded[0] != name:
+                    rejected['нет согласия эталонов'] += 1
+                    continue
+                if old_distance > threshold and info[2] > old_distance - .015:
+                    rejected['нет улучшения дистанции'] += 1
+                    continue
+                # If only the initial detector was weak, require actual evidence
+                # of better detection rather than reusing a weak observation.
+                if f.det_score < .25 and new.det_score < f.det_score + .10:
+                    rejected['нет улучшения детекции'] += 1
+                    continue
+                proposals[name].append((f, new, info, old_distance))
+            if file_stamp(path) != stamp:
+                rejected['файл изменился при уточнении'] += sum(len(rows) for rows in proposals.values())
+                continue
+            for name, rows in proposals.items():
+                if len(rows) != 1:
+                    rejected['конфликт повторных назначений'] += len(rows)
+                    continue
+                f, new, info, old_distance = rows[0]
+                if any(_bbox_iou(new.bbox, other[1].bbox) >= .35
+                       for other_name, others in proposals.items() if other_name != name for other in others):
+                    rejected['перекрытие повторных детекций'] += 1
+                    continue
+                # Preserve the original technical rejection and preference score:
+                # local detection is an identity recovery, not a way to bypass
+                # quality selection. Recomputed metrics may add rejection reasons.
+                new.quality_reasons = list(dict.fromkeys(f.quality_reasons + new.quality_reasons))
+                new.preference_score = f.preference_score
+                for field_name in FaceRecord.__dataclass_fields__:
+                    setattr(f, field_name, getattr(new, field_name))
+                details[id(f)] = info
+                restored[id(f)] = 'local-retry'
+                if self.settings.verbose_diagnostics:
+                    self.log(f'{path.name}: локальная детекция; ID={name}; '
+                             f'distance={old_distance:.4f}->{info[2]:.4f}; bbox={f.bbox}; '
+                             f'отбор={"нет" if f.quality_reasons else "да"}')
+        self.log(f'Локальная детекция: попыток={attempts}; определено={len(restored)}; '
+                 + '; '.join(f'{k}={v}' for k,v in sorted(rejected.items())))
+        return restored
+
+    def _retry_missing_faces(self, analyses, details, references, expanded_references, anchor_ids, temp_dir, *, support_ids=None):
+        if getattr(self.engine, 'detector', None) is None:
+            return {}
+        def eligible(f, *, anchor=False):
+            return not recognition_issues(f, anchor=anchor, min_face_px=self.settings.min_face_px,
+                                          blur_threshold=self.settings.blur_threshold)
+        selection_stats = {}
+        candidates = missing_face_candidates(analyses, details, anchor_ids, eligible, self._check_cancel,
+                                             getattr(self.settings, 'series_max_gap_seconds', 12.),
+                                             max_filename_gap=getattr(self.settings, 'series_max_filename_gap', 5),
+                                             diagnostics=selection_stats, flexible=True, support_ids=support_ids)
+        threshold = self.settings.match_threshold
+        direct_limit = min(.40, threshold)
+        # Require the two adjacent observations to agree independently.
+        predicted = len(candidates)
+        candidates = [row for row in candidates if float(1 - _l2_normalize(row[3].embedding) @
+                      _l2_normalize(row[4].embedding)) <= direct_limit]
+        selection_stats['нет сходства соседних наблюдений'] = predicted - len(candidates)
+        self.log('Пропущенные лица — отбор областей: ' + '; '.join(
+            f'{k}={v}' for k,v in selection_stats.items()))
+        _, _, limit, per_photo = search_limits(getattr(self.settings, "search_depth", "standard"), len(analyses))
+        jobs = defaultdict(list)
+        count = 0
+        for a,bbox,name,prev,nxt in candidates:
+            if count >= limit:
+                break
+            if len(jobs[a.path]) < per_photo:
+                jobs[a.path].append((a, bbox, (name, prev, nxt)))
+                count += 1
+        self.log(f'Пропущенные лица: перспективных={len(candidates)}; выбрано={count}; лимит={limit}')
+        recovered = {}
+        rejected = defaultdict(int)
+        index = 0
+        if jobs:
+            self.progress(0, count, "Поиск пропущенных лиц")
+        for path, group, stamp, observations in self._local_observations(jobs, temp_dir, rejected, score=True):
+            proposals = []
+            for (a, bbox, (name, prev, nxt)), (new, error) in zip(group, observations):
+                self._check_cancel()
+                index += 1
+                self.progress(index, count, f"Поиск пропущенных лиц: {path.name}")
+                if error or new is None:
+                    rejected[error or 'нет уверенной детекции'] += 1
+                    continue
+                if (not eligible(new) or new.det_score < max(.40, self.settings.detector_threshold)
+                        or _bbox_iou(new.bbox,bbox) < .5):
+                    rejected['качество или геометрия'] += 1
+                    continue
+                if any(_bbox_iou(f.bbox,new.bbox) >= .10 or details[id(f)][0] == name for f in a.faces):
+                    rejected['занятая позиция или ID'] += 1
+                    continue
+                info = self._match_face(new, references)
+                expanded = self._match_face(new, expanded_references)
+                if info[0] != name or expanded[0] != name or any(
+                        float(1 - _l2_normalize(new.embedding) @ _l2_normalize(f.embedding)) > direct_limit
+                        for f in (prev,nxt)):
+                    rejected['нет согласия эталонов и соседей'] += 1
+                    continue
+                proposals.append((a, name, new, info))
+            if file_stamp(path) != stamp:
+                rejected['файл изменился'] += len(proposals)
+                continue
+            for i, (a, name, new, info) in enumerate(proposals):
+                if any(i != j and (name == other_name or _bbox_iou(new.bbox, other.bbox) >= .10)
+                       for j, (_, other_name, other, _) in enumerate(proposals)):
+                    rejected['конфликт новых детекций'] += 1
+                    continue
+                new.source = 'series-missing'
+                a.faces.append(new)
+                details[id(new)] = info
+                recovered[id(new)] = 'series-missing'
+                if self.settings.verbose_diagnostics:
+                    self.log(f'{path.name}: восстановлено пропущенное лицо; ID={name}; distance={info[2]:.4f}; bbox={new.bbox}')
+        self.log(f'Пропущенные лица: определено={len(recovered)}; ' + '; '.join(f'{k}={v}' for k,v in sorted(rejected.items())))
+        return recovered
+
+    def _refresh_written_cache(self, analyses, written, temp_dir):
+        if not written:
+            return
+        stamps = {a.path: getattr(a, 'source_stamp', None) for a in analyses}
+        cache = None
+        updated = checked = 0
+        try:
+            key = signature(self.settings, self.engine, False, MODEL_DIR)
+            if not key:
+                return
+            cache = AnalysisCache(cache_path(), key, self.log, self.settings.cache_max_mib * 1048576, self.settings.cache_days)
+            if cache.db is None:
+                return
+            candidates = []
+            for path in sorted(written, key=str):
+                self._check_cancel()
+                old, new = stamps.get(path), file_stamp(path)
+                if not old or not new or old == new:
+                    continue
+                if cache.db.execute('SELECT 1 FROM analyses WHERE path=? AND stamp=? LIMIT 1',
+                                    (cache.path_key(path), old)).fetchone():
+                    candidates.append((path, old, new))
+            def verify(item):
+                path, old, new = item
+                self._check_cancel()
+                try:
+                    if file_stamp(path) != new:
+                        return None
+                    return pixel_hash(decode_image(path, temp_dir))
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    self.log(f'Кэш после XMP: {path.name}: {exc}')
+                    return None
+            # A bounded group of parallel decodes, no full images retained.
+            workers = max(1, min(8, self.settings.decode_workers))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='cff-cache-verify') as executor:
+                for start in range(0, len(candidates), workers):
+                    batch = candidates[start:start+workers]
+                    for index, ((path, old, new), pixels) in enumerate(zip(batch, executor.map(verify, batch)), start+1):
+                        self._check_cancel()
+                        if pixels is not None and file_stamp(path) == new:
+                            checked += 1
+                            updated += cache.refresh_pixels(path, old, new, pixels)
+                        self.progress(index, len(candidates), f'Проверка кэша после XMP: {path.name}')
+        except CancelledError:
+            raise
+        except Exception as exc:
+            self.log(f'Кэш после XMP: обновление пропущено ({exc})')
+        finally:
+            if cache:
+                cache.close(report=False)
+            self.log(f'Кэш после XMP: проверено файлов={checked}; обновлено записей={updated}')
+
     def _write_csv_atomic(self, path: Path, header: list[str], rows: list[list[object]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with atomic_path(path) as temp:
@@ -1164,8 +1840,24 @@ class ChildFaceFinder:
 
     @guarded_run
     def run(self, references_dir: Path | None, photos_dir: Path, output_csv: Path | None) -> RunSummary:
+        try:
+            return self._run(references_dir, photos_dir, output_csv)
+        finally:
+            self.engine.close()
+
+    def _run(self, references_dir: Path | None, photos_dir: Path, output_csv: Path | None) -> RunSummary:
+        started = stage_started = perf_counter()
+        def stage_done(name):
+            nonlocal stage_started
+            now = perf_counter()
+            self.log(f"Время этапа — {name}: {now - stage_started:.3f} с")
+            stage_started = now
+
+        self.log("Алгоритм распознавания: identity-refinement-4.6")
+        self.log(f"Глубина поиска: {getattr(self.settings, 'search_depth', 'standard')}")
         self._check_cancel()
         workflow = getattr(self.settings, 'workflow', None)
+        self.engine.discovery_mode = references_dir is None
         if workflow is not None:
             workflow.validate(references_dir, photos_dir, output_csv)
         elif references_dir is None and not self.settings.write_xmp_tags:
@@ -1173,7 +1865,7 @@ class ChildFaceFinder:
         csv_enabled = workflow is None or workflow.output == 'csv'
         details_enabled = workflow is None or workflow.detailed_csv
         xmp_enabled = self.settings.write_xmp_tags if workflow is None else (workflow.people_enabled or workflow.labels_enabled)
-        select_best = self.settings.select_best_series if workflow is None else workflow.labels_enabled
+        select_best = self.settings.select_best_series if workflow is None else (workflow.labels_enabled or (csv_enabled and details_enabled))
 
         removed_temp, failed_temp = cleanup_stale_temp_dirs()
         if removed_temp:
@@ -1193,14 +1885,22 @@ class ChildFaceFinder:
                 embedded_xmp.self_test()
                 self._check_cancel()
 
+        self.engine.preference_model = None
+        if select_best and self.settings.preference_mode != "off":
+            try:
+                personal_path = resolve_personal_path(self.settings.preference_mode, self.settings.preference_path)
+                self.engine.preference_model = PreferenceModel(self.settings.preference_mode, personal_path, self.log)
+            except Exception as exc:
+                self.log(f"Модель оценки недоступна, используется технический отбор: {exc}")
         self.engine.initialize()
         self._check_cancel()
 
+        stage_done("Подготовка и прогрев моделей")
         with make_system_temp_dir() as temp_name:
             temp_dir = Path(temp_name)
             self.log(f"Временный каталог ОС: {temp_dir}")
             references = self._build_references(references_dir, temp_dir) if references_dir is not None else None
-
+            stage_done("Эталонные фотографии")
 
             analyses: list[ImageAnalysis] = []
             failed_analyses = []
@@ -1219,7 +1919,7 @@ class ChildFaceFinder:
                     self.log(
                         f"{analysis.path.name}: full={analysis.full_detected}; "
                         f"tiles=+{analysis.tile_detected} ({analysis.tiles_used} проходов SCRFD); "
-                        f"после NMS/ArcFace={len(analysis.faces)}; rescue={rescue_count}"
+                        f"после NMS={len(analysis.faces)}; ArcFace={sum(not f.analysis_skipped for f in analysis.faces)}; rescue={rescue_count}"
                     )
 
             if self.cancel_event.is_set():
@@ -1227,6 +1927,15 @@ class ChildFaceFinder:
 
             if not analyses:
                 raise RuntimeError("Ни одну фотографию не удалось обработать. Проверьте журнал; предыдущие результаты не изменены.")
+            if getattr(self.settings, 'search_depth', 'standard') == 'maximum':
+                skipped_size = sum(f.analysis_skipped and self.engine._prefilter_reason(f) == 'size'
+                                   for a in analyses for f in a.faces)
+                skipped_conf = sum(f.analysis_skipped and self.engine._prefilter_reason(f) == 'confidence'
+                                   for a in analyses for f in a.faces)
+                self.log(f"Предварительный отбор: без ArcFace/landmarks/FBP={skipped_size+skipped_conf}; "
+                         f"малый размер={skipped_size}; низкая уверенность={skipped_conf}; "
+                         f"полный анализ={sum(not f.analysis_skipped for a in analyses for f in a.faces)}")
+            stage_done("Декодирование и нейросетевой анализ съёмки")
             self.progress(0, 0, "Подготовка результатов анализа…")
             analyses.sort(key=lambda a: (str(a.path).casefold(), str(a.path)))
             discovered = {}
@@ -1236,6 +1945,7 @@ class ChildFaceFinder:
                     if self.cancel_event.is_set():
                         raise CancelledError("Обработка отменена")
                 self.progress(0, 0, "Объединение уникальных лиц и сохранение каталога…")
+                galleries = {}
                 names, vectors, discovered = assign_identities(
                     analyses, photos_dir, self.settings.match_threshold,
                     self.settings.ambiguity_margin, check_cancel,
@@ -1243,13 +1953,20 @@ class ChildFaceFinder:
                     min_face_px=self.settings.min_face_px,
                     blur_threshold=self.settings.blur_threshold,
                     log=self.log,
+                    galleries_out=galleries,
+                    max_gap_seconds=getattr(self.settings, "series_max_gap_seconds", 12.),
+                    max_filename_gap=getattr(self.settings, "series_max_filename_gap", 5),
                 )
                 references = ReferenceSet(
                     person_ids=names,
-                    matrix=np.stack(vectors) if vectors else np.empty((0, 512), dtype=np.float32),
-                    ref_person_indices=np.arange(len(names), dtype=np.int32), file_count=0,
+                    matrix=np.concatenate([galleries[n] for n in names], axis=0) if names else np.empty((0, 512), dtype=np.float32),
+                    ref_person_indices=np.repeat(np.arange(len(names), dtype=np.int32), [len(galleries[n]) for n in names]) if names else np.empty(0, dtype=np.int32), file_count=0,
                 )
                 self.log(f"Без эталонов: каталог содержит {len(names)} ID; ChildFaceFinder_people.json")
+                stage_done("Каталог уникальных лиц")
+            if references_dir is not None and getattr(self.settings, 'search_depth', 'standard') in ('deep', 'maximum'):
+                self._preserve_primary_pass(analyses, references, temp_dir)
+                stage_done("Сохранение уверенных базовых наблюдений")
             metadata_people: dict[Path, set[str]] = defaultdict(set)
 
             # Первый проход matching: только исходные пользовательские эталоны.
@@ -1279,11 +1996,14 @@ class ChildFaceFinder:
                         and not recognition_issues(face, anchor=True, min_face_px=self.settings.min_face_px,
                                                    blur_threshold=self.settings.blur_threshold)
                         and not face.source.startswith("rescue-")
+                        and face.source != 'base-preserved'
                         and face.det_score >= max(0.40, self.settings.detector_threshold)
                         and dist <= anchor_limit_distance
                     ):
                         anchor_candidates[person_id].append((dist, face.embedding))
                 base_matches[analysis_index] = rows
+
+            stage_done("Первичное сопоставление")
 
             # Session anchors: до 8 самых уверенных лиц на цель. Они создаются
             # только из первого прохода и никогда из восстановленных совпадений,
@@ -1294,7 +2014,15 @@ class ChildFaceFinder:
             self.progress(0, 0, "Подготовка дополнительных образцов лиц…")
             for person, values in anchor_candidates.items():
                 values.sort(key=lambda item: item[0])
-                for _dist, vector in values[:8]:
+                # Prefer distinct views among already verified session anchors.
+                chosen = []
+                for _dist, vector in values:
+                    if any(float(np.dot(vector, previous)) > 0.96 for previous in chosen):
+                        continue
+                    chosen.append(vector)
+                    if len(chosen) == 8:
+                        break
+                for vector in chosen:
                     extra_vectors.append(vector)
                     extra_indices.append(person_index[person])
 
@@ -1315,6 +2043,8 @@ class ChildFaceFinder:
                     f"для {len(anchor_candidates)} целей."
                 )
 
+            stage_done("Подготовка временных эталонов")
+
             matches: dict[tuple[str, str], tuple[float, str]] = {}
             match_details: dict[tuple[str, str], tuple[float, str, FaceRecord, Path]] = {}
             identity_details = {}
@@ -1328,23 +2058,17 @@ class ChildFaceFinder:
             identified_faces = 0
             detected_faces = sum(len(analysis.faces) for analysis in analyses)
 
-            for analysis_index, analysis in enumerate(track(analyses, self.progress, "Уточнение совпадений и отбор", lambda a: a.path.name)):
-                try:
-                    relative_path = analysis.path.relative_to(photos_dir).as_posix()
-                except ValueError:
-                    relative_path = analysis.path.name
-                photo_id = analysis.path.stem
-                per_photo_accept: dict[str, tuple[float, str, FaceRecord]] = {}
-                per_photo_reject: dict[str, tuple[float, str, str]] = {}
-                review_for_photo: list[list[object]] = []
-
+            final_details = {}
+            recovered_faces = set()
+            anchor_ids = set()
+            context_support = set()
+            original_by_face = {id(f): info for rows in base_matches.values() for f, info in rows}
+            for analysis_index, analysis in enumerate(track(analyses, self.progress, "Повторное сопоставление", lambda a: a.path.name)):
                 evaluated = []
-                recovered_faces = set()
                 for face, base_info in base_matches[analysis_index]:
                     if self.cancel_event.is_set():
                         raise CancelledError("Обработка отменена")
                     person_id, best_id, dist, second_id, second_dist, match_problem = base_info
-                    recovered_by_anchor = False
 
                     # Только пограничные лица рассматриваются повторно. Требуем,
                     # чтобы исходно лучшей целью оставалась та же цель, а расширенная
@@ -1370,10 +2094,81 @@ class ChildFaceFinder:
                             recovered_faces.add(id(face))
                     evaluated.append((face, (person_id, best_id, dist, second_id, second_dist, match_problem)))
 
+                if references_dir is not None:
+                    evaluated = resolve_reference_conflicts(evaluated, references, self.settings.match_threshold,
+                                                            self.settings.ambiguity_margin)
                 for face, info in unique_photo_matches(evaluated, self.settings.ambiguity_margin):
+                    final_details[id(face)] = info
+                    if references_dir is not None and info[0] is not None and face.source != 'base-preserved':
+                        base = original_by_face[id(face)]
+                        if base[0] == info[0] and base[2] <= anchor_limit_distance and not base[5]:
+                            anchor_ids.add(id(face))
+                        # Geometry-only support: independently accepted original match.
+                        # Never use a recovered or conflicting identity as support.
+                        if (base[0] == info[0] and not base[5]
+                                and base[2] <= self.settings.match_threshold - max(.04, self.settings.ambiguity_margin)
+                                and face.det_score >= max(.40, self.settings.detector_threshold)):
+                            context_support.add(id(face))
+            stage_done("Временные эталоны и разрешение конфликтов")
+
+            refinement_sources = {}
+            if references_dir is not None and getattr(self.settings, "search_depth", "standard") != "fast":
+                baseline_ids = sum(info[0] is not None for info in final_details.values())
+                baseline_accepted = sum(final_details[id(f)][0] is not None and not f.quality_reasons
+                                        for a in analyses for f in a.faces)
+                self.log(f"Базовый алгоритм (до новых уточнений): определено={baseline_ids}; "
+                         f"пригодно={baseline_accepted}")
+                self.progress(0, 0, "Уточнение по галереям эталонов…")
+                def eligible(face, *, anchor=False):
+                    return not recognition_issues(face, anchor=anchor,
+                        min_face_px=self.settings.min_face_px, blur_threshold=self.settings.blur_threshold)
+                gallery_recovered, context_recovered = refine_reference_matches(
+                    analyses, final_details, references, self.settings.match_threshold,
+                    self.settings.ambiguity_margin, eligible, self._check_cancel, self.log,
+                    anchor_ids=anchor_ids, max_gap_seconds=getattr(self.settings, "series_max_gap_seconds", 12.),
+                    verbose=self.settings.verbose_diagnostics, progress=self.progress)
+                refinement_sources.update(gallery_recovered)
+                refinement_sources.update(context_recovered)
+                self.log(f"Уточнение распознавания: до={sum(info[0] is not None for info in final_details.values())-len(refinement_sources)}; "
+                         f"галереи=+{len(gallery_recovered)}; серии=+{len(context_recovered)}; "
+                         f"после={sum(info[0] is not None for info in final_details.values())}")
+                stage_done("Дополнительное уточнение эталонного режима")
+                local_recovered = self._retry_reference_faces(analyses, final_details, references,
+                                                              expanded_references, temp_dir)
+                refinement_sources.update(local_recovered)
+                stage_done("Адресная повторная детекция")
+                missing_recovered = self._retry_missing_faces(analyses, final_details, references,
+                                                               expanded_references, anchor_ids, temp_dir, support_ids=context_support)
+                refinement_sources.update(missing_recovered)
+                detected_faces += len(missing_recovered)
+                final_ids = sum(info[0] is not None for info in final_details.values())
+                final_accepted = sum(final_details[id(f)][0] is not None and not f.quality_reasons
+                                     for a in analyses for f in a.faces)
+                self.log(f"Сравнение в одном прогоне: определено={baseline_ids}->{final_ids}; "
+                         f"пригодно={baseline_accepted}->{final_accepted}; "
+                         f"галереи=+{len(gallery_recovered)}; серии=+{len(context_recovered)}; "
+                         f"локальная детекция=+{len(local_recovered)}; пропущенные лица=+{len(missing_recovered)}")
+                stage_done("Поиск пропущенных лиц по серии")
+
+            self.engine.release_models()
+            stage_done("Освобождение моделей")
+
+            for analysis_index, analysis in enumerate(track(analyses, self.progress, "Уточнение совпадений и отбор", lambda a: a.path.name)):
+                try:
+                    relative_path = analysis.path.relative_to(photos_dir).as_posix()
+                except ValueError:
+                    relative_path = analysis.path.name
+                photo_id = analysis.path.stem
+                per_photo_accept: dict[str, tuple[float, str, FaceRecord]] = {}
+                per_photo_reject: dict[str, tuple[float, str, str]] = {}
+                review_for_photo: list[list[object]] = []
+
+                for face in analysis.faces:
+                    self._check_cancel()
+                    info = final_details[id(face)]
                     person_id, best_id, dist, second_id, second_dist, match_problem = info
                     recovered_by_anchor = id(face) in recovered_faces
-                    if recovered_by_anchor and person_id is not None:
+                    if recovered_by_anchor and person_id is not None and id(face) not in refinement_sources:
                         recovered += 1
                     if person_id is None or match_problem:
                         review_for_photo.append([
@@ -1390,8 +2185,8 @@ class ChildFaceFinder:
 
                     identified_faces += 1
                     metadata_people[analysis.path].add(person_id)
-                    identity_details[(person_id, relative_path)] = (dist, face.source, face, analysis.path)
-                    match_source = "session-anchor" if recovered_by_anchor else face.source
+                    match_source = refinement_sources.get(id(face), "session-anchor" if recovered_by_anchor else face.source)
+                    identity_details[(person_id, relative_path)] = (dist, refinement_sources.get(id(face), face.source), face, analysis.path)
                     if face.quality_reasons:
                         reason = "; ".join(face.quality_reasons)
                         old = per_photo_reject.get(person_id)
@@ -1427,6 +2222,7 @@ class ChildFaceFinder:
             if recovered:
                 self.log(f"Session anchors: восстановлено пограничных совпадений: {recovered}")
 
+            stage_done("Формирование результатов и фильтрация качества")
             self._check_cancel()
             match_rows = [
                 [person_id, Path(relative_path).stem, relative_path]
@@ -1465,6 +2261,7 @@ class ChildFaceFinder:
                         eye_left=face.eye_left,
                         eye_right=face.eye_right,
                         pose=face.pose,
+                        preference_score=face.preference_score,
                     )
                     for (person_id, relative_path), (dist, source, face, path) in
                     (identity_details if workflow is not None and not workflow.filter_quality else match_details).items()
@@ -1498,6 +2295,7 @@ class ChildFaceFinder:
                         eye_text,
                         f"{selection.pose_score:.4f}",
                         candidate.source,
+                        "" if candidate.preference_score is None else f"{candidate.preference_score:.4f}",
                     ])
                 if csv_enabled and details_enabled:
                     best_csv = output_csv.with_name(output_csv.stem + "_best.csv")
@@ -1506,7 +2304,7 @@ class ChildFaceFinder:
                         [
                             "Идентификатор цели", "номер фото с этой целью", "Исходный файл",
                             "Серия", "Кадров в серии", "Best score", "Cosine distance",
-                            "Резкость лица", "Открытость глаз", "Pose score", "Источник",
+                            "Резкость лица", "Открытость глаз", "Pose score", "Источник", "Оценка модели дублей",
                         ],
                         best_rows,
                     )
@@ -1515,6 +2313,7 @@ class ChildFaceFinder:
                     f"Серии: выбрано лучших кадров: {best_series_count}" + (f"; CSV: {best_csv}" if best_csv else "")
                 )
 
+            stage_done("Выбор лучших кадров и подготовка вывода")
             xmp_written = 0
             xmp_unchanged = 0
             xmp_failed = 0
@@ -1544,6 +2343,10 @@ class ChildFaceFinder:
                     f"ошибок={xmp_failed}. Запись метаданных завершена."
                 )
 
+            stage_done("Запись XMP")
+            if xmp_enabled and xmp_summary.embedded_written:
+                self._refresh_written_cache(analyses, xmp_summary.embedded_written, temp_dir)
+                stage_done("Проверка пикселей и актуализация кэша после XMP")
             if csv_enabled:
                 rows = match_rows
                 header = ["Идентификатор цели", "номер фото с этой целью", "Исходный файл"]
@@ -1559,6 +2362,7 @@ class ChildFaceFinder:
                         ["Идентификатор цели", "номер фото", "Исходный файл", "Причина", "Cosine distance", "Источник"], rejected_rows)
                     self._write_csv_atomic(review_csv,
                         ["номер фото", "Исходный файл", "Лучший кандидат", "Distance", "Второй кандидат", "Distance 2", "Причина", "Источник", "Лицо (x1,y1,x2,y2)", "Статус"], reviews)
+            stage_done("Запись CSV")
             transfer_summary = None
             if workflow is not None and workflow.output == 'folders':
                 output_people = defaultdict(set)
@@ -1571,12 +2375,16 @@ class ChildFaceFinder:
                 self.log('Раскладка фотографий и XMP по папкам людей…')
                 transfer_summary = export_people(output_people, photos_dir, workflow.destination,
                     move=workflow.transfer == 'move', all_photos=photo_paths,
+                    protected_roots=(references_dir,) if references_dir is not None else (),
                     blocked=blocked, cancel=self._check_cancel, log=self.log, progress=self.progress)
+            stage_done("Копирование или перемещение")
             if reviews and review_csv is None:
                 self.log('Фотографии для проверки (CSV-отчёт выключен):')
                 for row in reviews:
                     self.log(f"  {row[1]}: {row[6]}")
 
+        stage_done("Диагностика и завершение")
+        self.log(f"Время обработки: {perf_counter()-started:.3f} с")
         found_people = len({person for people in metadata_people.values() for person in people})
         review_photos = len({row[1] for row in reviews})
         self.log(f"Распознавание: людей={found_people}; лиц обнаружено={detected_faces}; "

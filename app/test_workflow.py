@@ -241,3 +241,46 @@ def test_output_progress_resets_and_tracks_completed_photos(tmp_path, move):
     assert events[-1][:2] == (2, 2)
     assert [v[0] for v in events] == [0, 0, 1, 1, 2]
     assert all(('Перемещение' if move else 'Копирование') in v[2] for v in events)
+
+@pytest.mark.parametrize('move', [False, True])
+def test_parent_destination_with_source_name_collisions(tmp_path, move):
+    refs = tmp_path / '111' / '111'
+    photos = tmp_path / '111' / '222'
+    refs.mkdir(parents=True)
+    photos.mkdir()
+    reference = refs / 'ref.jpg'
+    reference.write_bytes(b'reference')
+    image = photos / 'photo.jpg'
+    image.write_bytes(b'photo')
+    xmp = image.with_suffix('.xmp')
+    xmp.write_bytes(b'metadata')
+    WorkflowOptions(output='folders', destination=tmp_path).validate(refs, photos, None)
+    result = export_people({image: {'111', '111 (2)', 'Child'}}, photos, tmp_path,
+                           move=move, protected_roots=(refs,))
+    assert result.failed == 0 and result.copies == 3
+    assert reference.read_bytes() == b'reference'
+    for name in ('111 (2)', '111 (2) (2)', 'Child'):
+        assert (tmp_path/name/'photo.jpg').read_bytes() == b'photo'
+        assert (tmp_path/name/'photo.xmp').read_bytes() == b'metadata'
+    assert image.exists() == (not move)
+    assert xmp.exists() == (not move)
+
+
+def test_parent_destination_reserves_reference_folder(tmp_path):
+    refs = tmp_path/'References'; refs.mkdir()
+    photos = tmp_path/'Photos'; photos.mkdir()
+    image = photos/'a.jpg'; image.write_bytes(b'a')
+    result = export_people({image: {'References', 'Photos'}}, photos, tmp_path,
+                           protected_roots=(refs,))
+    assert result.failed == 0
+    assert list(refs.iterdir()) == []
+    assert (tmp_path/'References (2)'/'a.jpg').is_file()
+    assert (tmp_path/'Photos (2)'/'a.jpg').is_file()
+
+
+@pytest.mark.parametrize('kind', ['same', 'inside'])
+def test_output_still_rejects_source_or_child(tmp_path, kind):
+    photos = tmp_path/'source'; photos.mkdir()
+    dest = photos if kind == 'same' else photos/'out'
+    with pytest.raises(ValueError):
+        export_people({}, photos, dest)

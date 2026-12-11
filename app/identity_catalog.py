@@ -1,7 +1,9 @@
-"""Two-pass, constrained face grouping; no image/analysis cache."""
+"""Constrained face grouping with conservative identity refinement."""
 import json
 import re
 from pathlib import Path
+from itertools import groupby
+from identity_refinement import merge_fragments, resolve_photo, refine_neighbours, distances as gallery_distances
 
 import numpy as np
 from runtime_safety import atomic_path, file_snapshot
@@ -23,6 +25,8 @@ def recognition_issues(face, *, anchor=False, min_face_px=45, blur_threshold=45)
         issues.append('недостаточный размер лица для распознавания')
     if not np.isfinite(score) or not 0 <= score <= 1 or score < (.6 if anchor else .25):
         issues.append('низкая уверенность детектора')
+    if getattr(face, 'analysis_skipped', False):
+        return issues or ['нейросетевой анализ не выполнялся']
     blur = getattr(face, 'blur_score', None)
     if blur is not None and (not np.isfinite(blur) or blur < (max(30, blur_threshold) if anchor else max(10, blur_threshold * .25))):
         issues.append('недостаточная резкость для распознавания')
@@ -60,7 +64,8 @@ def _gallery(vectors, limit=8):
 
 
 def assign_identities(analyses, folder, threshold, margin, cancel, *, details=None,
-                      min_face_px=45, blur_threshold=45, log=None):
+                      min_face_px=45, blur_threshold=45, log=None, galleries_out=None,
+                      max_gap_seconds=12., max_filename_gap=5):
     """Group reliable faces globally, then match weaker faces to frozen galleries.
 
     details holds the same match tuples as the reference matcher. Unresolved
@@ -129,12 +134,23 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
     if groups:
         owners = np.array([i for i, g in enumerate(groups) for _ in g['vectors']])
         matrix = np.stack([v for g in groups for v in g['vectors']])
+        # At this stage every unsaved group is a single anchor from one photo.
+        # Co-occurring faces cannot be its identity, so do not spend its 16
+        # neighbour slots on them or defer an anchor because of its own photo.
+        # Faces from other photos still see all those competing observations.
+        photo_indices = {}
+        for index, owner in enumerate(owners):
+            for photo in groups[int(owner)]['photos']:
+                photo_indices.setdefault(photo, []).append(index)
         for start in range(0, len(matrix), 128):
             cancel()
             distances = 1 - matrix[start:start + 128] @ matrix.T
             for offset, row in enumerate(distances):
                 i = start + offset
-                row[owners == owners[i]] = np.inf
+                owner = int(owners[i])
+                row[owners == owner] = np.inf
+                for photo in groups[owner]['photos']:
+                    row[photo_indices[photo]] = np.inf
                 k = min(16, len(row))
                 candidates = np.argpartition(row, k - 1)[:k]
                 # If equally plausible neighbours are different faces from the
@@ -187,6 +203,9 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
         gb['photos'] = set()
         gb['members'] = []
     groups = [g for i, g in enumerate(groups) if root(i) == i and i not in deferred]
+    for group in groups:
+        group['gallery'] = _gallery(group['vectors'])
+    groups = merge_fragments(groups, threshold, strict, margin, cancel, log, gallery_builder=_gallery)
     number = max([int(n.split('_')[1]) for n in names_seen if re.fullmatch(r'Лицо_\d+', n)] or [0]) + 1
     for group in groups:
         if group['name'] is None:
@@ -206,53 +225,50 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
             details[id(face)] = (group['name'], group['name'], 0., None, None, None)
             used.setdefault(photo, set()).add(group['name'])
     # Freeze samples here: second-pass matches never become new anchors.
-    proposals = []
-    for index, (photo, face) in enumerate(entries):
-        cancel()
-        if id(face) in assignments:
-            continue
-        issues = recognition_issues(face, **options)
-        if issues or not groups:
-            details[id(face)] = (None, '', float('inf'), None, None,
-                                 '; '.join(issues) if issues else 'нет надёжных образцов')
-            continue
-        vector = np.asarray(face.embedding, dtype=np.float64)
-        vector = (vector / np.linalg.norm(vector)).astype(np.float32)
-        if len(vector) != dimension:
-            raise ValueError('Несовместимый размер embedding лица')
-        distances = [float(np.min(1 - g['gallery'] @ vector)) for g in groups]
-        order = np.argsort(distances, kind='stable')
-        best = int(order[0])
-        second = int(order[1]) if len(order) > 1 else None
-        dist = distances[best]
-        second_dist = distances[second] if second is not None else None
-        problem = None
-        if dist > threshold:
-            problem = 'дистанция выше порога; отдельный ID не создан без надёжного образца'
-        elif second_dist is not None and second_dist - dist < max(margin, 1e-6):
-            problem = 'слишком близкая вторая цель'
-        info = (None, names[best], dist, names[second] if second is not None else None, second_dist, problem)
-        details[id(face)] = info
-        if problem is None:
-            proposals.append((dist, index, names[best]))
-    # Competing weak detections cannot silently steal one identity in one photo.
-    competing = {}
-    for dist, index, name in proposals:
-        competing.setdefault((entries[index][0], name), []).append((dist, index))
-    for dist, index, name in sorted(proposals):
-        cancel()
-        photo, face = entries[index]
-        competitors = [d for d, j in competing[(photo, name)] if j != index]
-        if name in used.get(photo, set()):
-            problem = 'этот человек уже найден в другом лице того же кадра'
-        elif competitors and min(competitors) - dist < max(margin, 1e-6):
-            problem = 'два лица одного кадра претендуют на один ID'
-        else:
+    anchor_ids = frozenset(assignments)
+    # Process one photograph at a time: do not retain all face/person scores.
+    for photo, photo_entries in groupby(entries, key=lambda row: row[0]):
+        rows = []
+        for _, face in photo_entries:
+            cancel()
+            if id(face) in assignments:
+                continue
+            issues = recognition_issues(face, **options)
+            if issues or not groups:
+                details[id(face)] = (None, '', float('inf'), None, None,
+                                     '; '.join(issues) if issues else 'нет надёжных образцов')
+                continue
+            vector = np.asarray(face.embedding, dtype=np.float64)
+            vector = (vector / np.linalg.norm(vector)).astype(np.float32)
+            if len(vector) != dimension:
+                raise ValueError('Несовместимый размер embedding лица')
+            samples = [gallery_distances(g['gallery'], vector) for g in groups]
+            scores = [float(d.min()) for d in samples]
+            order = np.argsort(scores, kind='stable')
+            best = int(order[0])
+            second = int(order[1]) if len(order) > 1 else None
+            dist = scores[best]
+            second_dist = scores[second] if second is not None else None
             problem = None
-            assignments[id(face)] = name
-            used.setdefault(photo, set()).add(name)
-        old = details[id(face)]
-        details[id(face)] = (name if problem is None else None, *old[1:5], problem)
+            if dist > threshold:
+                problem = 'дистанция выше порога; отдельный ID не создан без надёжного образца'
+            elif second_dist is not None and second_dist - dist < max(margin, 1e-6):
+                problem = 'слишком близкая вторая цель'
+            info = (None, names[best], dist, names[second] if second is not None else None, second_dist, problem)
+            details[id(face)] = info
+            if dist <= threshold:
+                rows.append((face, samples, info))
+        cancel()
+        for face, info in resolve_photo(rows, names, threshold, margin, used.get(photo, set()), cancel):
+            details[id(face)] = info
+            if info[0] is not None:
+                assignments[id(face)] = info[0]
+    refine_neighbours(analyses, details, names, [g['gallery'] for g in groups],
+                      threshold, margin, lambda f, **kw: not recognition_issues(f, **options, **kw),
+                      cancel, log, max_gap_seconds=max_gap_seconds, anchor_ids=anchor_ids,
+                      discovery_context=True, max_filename_gap=max_filename_gap)
+    assignments = {id(face): details[id(face)][0] for _, face in entries
+                   if details[id(face)][0] is not None}
     # Flag separate but similar groups for review, without forcing a merge.
     warnings = {}
     for a, ga in enumerate(groups):
@@ -275,8 +291,19 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
     ]}
     with atomic_path(path, expected=before, cancel=cancel) as temp:
         temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-    log(f'Группировка: людей в текущей папке {len(set(assignments.values()))}; '
+    observed = {}
+    for photo, face in entries:
+        name = assignments.get(id(face))
+        if name is not None:
+            observed.setdefault(name, set()).add(photo)
+    log(f'Группировка: людей в текущей папке {len(observed)}; '
         f'лиц определено {len(assignments)}/{len(entries)}')
+    log(f'Группировка — диагностика: ID в одном кадре={sum(len(p)==1 for p in observed.values())}; '
+        f'ID с похожими отдельными группами={sum(n in warnings for n in observed)}; '
+        f'определено с предупреждением={sum(n in warnings for n in assignments.values())}; '
+        f'не определено={len(entries)-len(assignments)}')
+    if galleries_out is not None:
+        galleries_out.update({g['name']: g['gallery'] for g in groups})
     return names, [g['gallery'][0] for g in groups], assignments
 
 
@@ -297,4 +324,52 @@ def unique_photo_matches(rows, margin):
                 continue
             face, info = result[index]
             result[index] = (face, (None, *info[1:5], 'два лица одного кадра претендуют на одного человека'))
+    return result
+
+def resolve_reference_conflicts(rows, references, threshold, margin):
+    """Reconsider competing reference matches as one assignment per photo."""
+    from scipy.optimize import linear_sum_assignment
+
+    eligible = [(i, f, info) for i, (f, info) in enumerate(rows)
+                if info[0] is not None or info[5] in (
+                    'слишком близкая вторая цель',
+                    'два лица одного кадра претендуют на одного человека')]
+    if len(eligible) < 2:
+        return rows
+    best_ids = [info[1] for _, _, info in eligible]
+    if len(set(best_ids)) == len(best_ids) and all(info[0] is not None for _, _, info in eligible):
+        return rows
+    names = references.person_ids
+    dist = np.full((len(eligible), len(names)), np.inf)
+    for k, (_, face, info) in enumerate(eligible):
+        v = face.embedding
+        d = np.clip(1 - references.matrix @ (v / max(float(np.linalg.norm(v)), 1e-12)), 0, 2)
+        np.minimum.at(dist[k], references.ref_person_indices, d)
+        # Retain independently validated second-pass evidence for this face only.
+        if info[0] is not None:
+            col = names.index(info[0])
+            dist[k, col] = min(dist[k, col], info[2])
+    gain = np.maximum(0, threshold - dist)
+    weights = np.pad(gain, ((0, 0), (0, len(eligible))))
+    r, c = linear_sum_assignment(weights, maximize=True)
+    total = weights[r, c].sum()
+    result = list(rows)
+    for k, col in zip(r, c):
+        idx, face, info = eligible[k]
+        resolved = col < len(names) and weights[k, col] > 0
+        contested = resolved and (np.count_nonzero(gain[k]) > 1 or np.count_nonzero(gain[:, col]) > 1)
+        if contested:
+            saved = weights[k, col]
+            weights[k, col] = -1
+            ar, ac = linear_sum_assignment(weights, maximize=True)
+            resolved = total - weights[ar, ac].sum() >= max(1e-6, margin)
+            weights[k, col] = saved
+        if resolved:
+            alternate = min((j for j in range(len(names)) if j != col),
+                            key=lambda j: dist[k, j], default=None)
+            result[idx] = face, (names[col], names[col], float(dist[k,col]),
+                                 names[alternate] if alternate is not None else None,
+                                 float(dist[k,alternate]) if alternate is not None else None, None)
+        else:
+            result[idx] = face, (None, *info[1:5], 'неоднозначное назначение лиц кадра')
     return result

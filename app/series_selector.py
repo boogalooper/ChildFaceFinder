@@ -36,6 +36,7 @@ class BestFrameCandidate:
     eye_left: float | None
     eye_right: float | None
     pose: tuple[float, float, float] | None
+    preference_score: float | None = None
 
 
 @dataclass(slots=True)
@@ -361,6 +362,9 @@ def select_best_from_series(
     ]
     eye_values = [value for candidate in pool if (value := _eye_value(candidate)) is not None]
 
+    measured = [c.preference_score for c in pool
+                if c.preference_score is not None and math.isfinite(c.preference_score)]
+    model_floor = max(measured) - 0.03 if len(measured) >= 2 else None
     best_candidate = pool[0]
     best_score = -1.0
     best_eye: float | None = None
@@ -392,6 +396,10 @@ def select_best_from_series(
             + 0.05 * det
         )
 
+        if (model_floor is not None and candidate.preference_score is not None
+                and math.isfinite(candidate.preference_score)
+                and candidate.preference_score < model_floor - 1e-12):
+            continue
         # Deterministic tie-breaks favor better identity, then sharper face,
         # then filename order rather than whichever dict happened to iterate first.
         candidate_blur = float(candidate.blur_score) if candidate.blur_score is not None else -1.0

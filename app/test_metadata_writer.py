@@ -170,3 +170,40 @@ def test_export_cancellation_propagates(tmp_path):
     with pytest.raises(Stop):
         XmpMetadataWriter().export({tmp_path/'photo.CR2': {'Имя'}}, check_cancel=cancel)
     assert not list(tmp_path.glob('*.xmp'))
+
+
+def test_semantically_identical_reordered_xmp_is_not_rewritten(tmp_path):
+    import xml.etree.ElementTree as ET
+    from metadata_writer import RDF_NS, DC_NS, LR_NS, IPTC_NS, CFF_NS, XMP_NS
+    image=tmp_path/'photo.cr2';image.touch()
+    writer=XmpMetadataWriter()
+    kwargs=dict(sync_people=True,sync_labels=True,legacy_best=False)
+    writer.export({image:{'Alice','Bob'}},{image},**kwargs)
+    path=image.with_suffix('.xmp')
+    tree=ET.parse(path);root=tree.getroot()
+    for ns,field in ((DC_NS,'subject'),(LR_NS,'hierarchicalSubject'),(IPTC_NS,'PersonInImage'),(CFF_NS,'People')):
+        bag=root.find(f'.//{{{ns}}}{field}/{{{RDF_NS}}}Bag')
+        bag[:]=list(reversed(list(bag)))
+    desc=root.find(f'.//{{{RDF_NS}}}Description')
+    desc.remove(desc.find(f'{{{XMP_NS}}}Label'));desc.set(f'{{{XMP_NS}}}Label','Select')
+    ET.indent(tree,space='  ');tree.write(path,encoding='utf-8')
+    before=path.read_bytes()
+    result=writer.export({image:{'Alice','Bob'}},{image},**kwargs)
+    assert result.unchanged_files==1 and result.written_files==0 and path.read_bytes()==before
+    result=writer.export({image:{'Alice'}},{image},**kwargs)
+    assert result.written_files==1 and b'Bob' not in path.read_bytes()
+
+
+def test_embedded_snapshot_skips_write_if_same_semantics(tmp_path,monkeypatch):
+    import embedded_xmp
+    writer=XmpMetadataWriter()
+    image=tmp_path/'photo.jpg';image.write_bytes(b'fake jpg')
+    side=tmp_path/'photo.cr2';side.touch()
+    kwargs=dict(sync_people=True,sync_labels=True,legacy_best=False)
+    writer.export({side:{'Alice'}},{side},**kwargs)
+    packet=side.with_suffix('.xmp').read_bytes()
+    monkeypatch.setattr(embedded_xmp,'read_snapshot',lambda *args:(packet,b'digest'))
+    def forbidden(*args):raise AssertionError('no write needed')
+    monkeypatch.setattr(embedded_xmp,'write',forbidden)
+    result=writer.export({image:{'Alice'}},{image},**kwargs)
+    assert result.unchanged_files==1 and result.failed_files==0 and not result.embedded_written

@@ -79,17 +79,30 @@ def _target_path(folder, source):
 
 
 def export_people(people_by_photo, source_root, destination, *, move=False,
-                  all_photos=None, blocked=None, cancel=lambda: None, log=lambda text: None,
+                  all_photos=None, blocked=None, protected_roots=(), cancel=lambda: None, log=lambda text: None,
                   progress=lambda done, total, name: None):
     source_root, destination = Path(source_root).resolve(), Path(destination).resolve()
-    if source_root == destination or source_root in destination.parents or destination in source_root.parents:
-        raise ValueError('Папки съёмки и результата должны находиться отдельно друг от друга')
+    roots = [source_root] + [Path(root).resolve() for root in protected_roots if root is not None]
+    if any(destination == root or root in destination.parents for root in roots):
+        raise ValueError('Папка результата не должна совпадать с исходниками или находиться внутри них')
     total = len(people_by_photo)
     stage = "Перемещение" if move else "Копирование"
     progress(0, total, f"{stage}: подготовка вывода")
     destination.mkdir(parents=True, exist_ok=True)
     people = sorted({p for names in people_by_photo.values() for p in names}, key=str.casefold)
     folders = _unique_target_folder_names(people)
+    # Reserve the entire source branch when exporting into an ancestor.
+    reserved = {root.relative_to(destination).parts[0].casefold()
+                for root in roots if destination in root.parents}
+    used = set(reserved)
+    for person in people:
+        base = folders[person]
+        candidate, number = base, 1
+        while candidate.casefold() in used:
+            number += 1
+            candidate = f'{base} ({number})'
+        folders[person] = candidate
+        used.add(candidate.casefold())
     siblings = {}
     for image in all_photos or people_by_photo:
         siblings.setdefault((str(image.parent.resolve()).casefold(), image.stem.casefold()), set()).add(image)
@@ -123,6 +136,9 @@ def export_people(people_by_photo, source_root, destination, *, move=False,
             for person in sorted(names, key=str.casefold):
                 cancel()
                 folder = destination / folders[person]
+                if any(folder.resolve() == root or root in folder.resolve().parents
+                       or folder.resolve() in root.parents for root in roots):
+                    raise ValueError('Папка человека пересекается с исходниками')
                 folder.mkdir(exist_ok=True)
                 if folder.resolve().parent != destination:
                     raise ValueError('Папка человека является внешней ссылкой')

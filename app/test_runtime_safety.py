@@ -140,3 +140,49 @@ def test_full_reference_run_is_independent_of_pipeline_order(engine_module, monk
         assert result.best_series_count == 1
         snapshots.append([p.read_bytes() for p in reports + [p.with_suffix('.xmp') for p in paths]])
     assert snapshots[0] == snapshots[1]
+
+
+def test_lock_removes_existing_marker_and_releases_on_exception(tmp_path):
+    lock = tmp_path / '.ChildFaceFinder.lock'
+    lock.write_bytes(b'\0')  # marker left by a previous version
+    with pytest.raises(ValueError):
+        with exclusive_lock(lock):
+            assert lock.exists()
+            with pytest.raises((RuntimeError, OSError)):
+                with exclusive_lock(lock):
+                    pytest.fail('lock was acquired twice')
+            raise ValueError('cancelled')
+    assert not lock.exists()
+    with exclusive_lock(lock):
+        pass
+    assert not lock.exists()
+
+
+def test_lock_does_not_remove_other_marker(tmp_path):
+    unrelated = tmp_path / 'other.lock'
+    unrelated.write_bytes(b'keep')
+    with exclusive_lock(tmp_path / 'result.lock'):
+        pass
+    assert unrelated.read_bytes() == b'keep'
+
+
+def test_windows_handle_requests_exclusive_delete_on_close(tmp_path, monkeypatch):
+    import ctypes
+    from runtime_safety import _windows_exclusive_lock
+    calls = []
+    class Api:
+        def CreateFileW(self, *args):
+            calls.append(args)
+            return 123
+        def CloseHandle(self, handle):
+            calls.append(handle)
+            return 1
+    api = Api()
+    # Python function objects allow ctypes signature attributes, bound methods do not.
+    kernel = NS(CreateFileW=lambda *args: api.CreateFileW(*args), CloseHandle=lambda h: api.CloseHandle(h))
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *args, **kw: kernel, raising=False)
+    lock = tmp_path / 'test.lock'
+    with pytest.raises(ValueError):
+        with _windows_exclusive_lock(lock):
+            raise ValueError('cancel')
+    assert calls == [(str(lock), 0xC0010000, 0, None, 4, 0x04000080, None), 123]

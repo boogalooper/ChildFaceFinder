@@ -58,3 +58,42 @@ def test_relocatable_repair_validates_runtime_not_raw_home_text():
     assert "APP_EXPECTED_BASE" in install
     assert "APP_EXPECTED_BASE" in repair
     assert "$HomeMoved" not in repair
+
+
+
+def test_launchers_have_separate_no_argument_branch():
+    for rel in ("run.bat", "setup/run_console.bat"):
+        run = (ROOT / rel).read_text(encoding="utf-8")
+        assert 'if "%~1"=="" goto :program_folder' in run
+        assert run.index('goto :program_folder') < run.index('%~f1') < run.index('cd /d')
+        assert 'if not defined CFF_START_FOLDER goto :no_argument' in run
+        no_arg = run.split('\n:no_argument\n', 1)[1].split('\n\n', 1)[0]
+        assert '%~f1' not in no_arg
+        assert '%CFF_START_FOLDER%' not in no_arg
+        assert ('pythonw.exe"' in no_arg or 'python.exe"' in no_arg)
+
+
+
+def test_windowed_entry_forwards_arguments(monkeypatch):
+    import sys
+    import types
+    import launch
+    seen = []
+    fake = types.ModuleType('app')
+    fake.main = lambda: seen.append(sys.argv[1:])
+    monkeypatch.setitem(sys.modules, 'app', fake)
+    for args in ([], [r'F:\AI tools\Photos']):
+        monkeypatch.setattr(sys, 'argv', ['launch.py', *args])
+        assert launch.main() == 0
+        assert seen[-1] == args
+
+
+def test_windowed_entry_reports_import_failure(monkeypatch, tmp_path, capsys):
+    import sys
+    import launch
+    monkeypatch.setitem(sys.modules, 'app', None)
+    monkeypatch.setattr(launch, '__file__', str(tmp_path / 'app' / 'launch.py'))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    assert launch.main() == 1
+    assert 'ModuleNotFoundError' in (tmp_path / 'childfacefinder_startup.log').read_text(encoding='utf-8')
+    assert 'ModuleNotFoundError' in capsys.readouterr().err

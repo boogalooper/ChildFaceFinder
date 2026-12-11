@@ -1,59 +1,67 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-set "CFF_START_FOLDER=%~f1"
-if "%CFF_START_FOLDER:~-1%"=="\" set "CFF_START_FOLDER=%CFF_START_FOLDER%."
-cd /d "%~dp0"
-title Child Face Finder launcher
-
 echo [Child Face Finder] Starting...
-echo Project: %CD%
-echo [1/3] Checking private CPython 3.11.16 environment...
+set "CFF_START_FOLDER="
+if "%~1"=="" goto :program_folder
+set "CFF_START_FOLDER=%~f1\."
 
+:program_folder
+cd /d "%~dp0"
+if errorlevel 1 goto :bad_folder
+title Child Face Finder launcher
+echo [1/2] Checking private CPython 3.11.16 environment...
 if not exist "venv\Scripts\python.exe" goto :not_installed
 if not exist "venv\Scripts\pythonw.exe" goto :not_installed
 if not exist "setup\repair_venv.ps1" goto :not_installed
+if not exist "app\app.py" goto :missing_app
+if not exist "app\launch.py" goto :missing_app
 
 set "POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if defined PROCESSOR_ARCHITEW6432 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "POWERSHELL_EXE=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%POWERSHELL_EXE%" set "POWERSHELL_EXE=powershell.exe"
 
-"%POWERSHELL_EXE%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup\repair_venv.ps1"
+"%POWERSHELL_EXE%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%CD%\setup\repair_venv.ps1"
 if errorlevel 1 goto :broken
 
-echo [2/3] Local Python environment OK.
-echo [3/3] Opening Child Face Finder...
-start "Child Face Finder" "venv\Scripts\pythonw.exe" "app\app.py" "%CFF_START_FOLDER%"
+echo [2/2] Opening Child Face Finder...
+if not defined CFF_START_FOLDER goto :no_argument
+start "Child Face Finder" "%CD%\venv\Scripts\pythonw.exe" "%CD%\app\launch.py" "%CFF_START_FOLDER%"
 if errorlevel 1 goto :launch_failed
-echo Interface launch requested. This window will close automatically.
-timeout /t 2 /nobreak >nul
 exit /b 0
+
+:no_argument
+start "Child Face Finder" "%CD%\venv\Scripts\pythonw.exe" "%CD%\app\launch.py"
+if errorlevel 1 goto :launch_failed
+exit /b 0
+
+:launch_failed
+echo Child Face Finder could not be started.
+echo Try setup\run_console.bat for diagnostics.
+pause
+exit /b 1
 
 :not_installed
 echo.
-echo Private Python environment is not ready in THIS program folder.
-echo Expected file:
-echo   %CD%\venv\Scripts\python.exe
-echo.
-if exist "tools\uv\uv.exe" echo Private uv is present, so a previous installation probably stopped before venv creation.
-if exist "tools\python" echo Private Python folder is present, so a previous installation probably stopped before venv creation.
-echo Run install.bat in this same folder and make sure it ends with:
-echo   Installation completed successfully.
-echo   Verified: ...\venv\Scripts\python.exe
-echo.
-echo Installer log: %CD%\childfacefinder_install.log
+echo Private Python environment is not ready in this program folder.
+echo Run install.bat in this same folder if the environment is missing.
+echo Installer log: "%CD%\childfacefinder_install.log"
 pause
 exit /b 1
 
 :broken
 echo.
-echo The private Python environment exists but could not be checked or repaired.
-echo Run install.bat once to rebuild it. System Python is NOT required.
-echo Installer log: %CD%\childfacefinder_install.log
+echo The private Python environment could not be checked or repaired.
+echo See the error above. Installer log: "%CD%\childfacefinder_install.log"
 pause
 exit /b 1
 
-:launch_failed
+:missing_app
 echo.
-echo Child Face Finder could not be started.
+echo Application files are missing. Extract the update into the program folder.
+pause
+exit /b 1
+
+:bad_folder
+echo Could not open the program folder.
 pause
 exit /b 1

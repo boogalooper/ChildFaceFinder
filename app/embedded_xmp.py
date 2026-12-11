@@ -35,6 +35,19 @@ def fingerprint(path, cancel=None):
     return digest.digest()
 
 
+def read_snapshot(path, cancel=None):
+    # Read once; digest and packet describe exactly the same bytes.
+    if cancel:
+        cancel()
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).digest()
+    with backend().ImageData(data) as image:
+        packet = image.read_raw_xmp().encode('utf-8') or None
+    if cancel:
+        cancel()
+    return packet, digest
+
+
 def read(path):
     # Python handles Unicode/long Windows paths; do not pass filenames to Exiv2.
     with backend().ImageData(path.read_bytes()) as image:

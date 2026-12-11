@@ -54,44 +54,75 @@ def atomic_path(target, *, expected=_UNCHECKED, cancel=None):
 
 
 @contextmanager
-def exclusive_lock(path):
-    """OS-owned advisory lock, released even after process termination.
+def _windows_exclusive_lock(path):
+    # A single kernel operation acquires the exclusive handle AND requests
+    # deletion on close. No unlock/close/unlink race, including on SMB.
+    import ctypes
+    from ctypes import wintypes
 
-    Keep the small lock file: unlinking it creates an inode race on POSIX.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stream = path.open('a+b')
-    locked = False
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, OPEN_ALWAYS,
+    # FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_NORMAL.
+    handle = create(str(path), 0xC0010000, 0, None, 4, 0x04000080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error in (32, 33, 303):  # sharing/lock violation or delete pending
+            raise RuntimeError(f'Уже выполняется другая операция: {path.parent}')
+        if error == 5:
+            raise RuntimeError(f'Нет доступа к блокировке (возможно, уже выполняется другая операция): {path}') from ctypes.WinError(error)
+        raise ctypes.WinError(error)
     try:
-        if os.name == 'nt':
-            import msvcrt
-            if path.stat().st_size == 0:
-                stream.write(b'\0')
-                stream.flush()
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise RuntimeError(f'Уже выполняется другая операция: {path.parent}') from exc
-        else:
-            import fcntl
+        yield
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def exclusive_lock(path):
+    """OS-owned exclusive lock; remove its file without unlocking a live writer."""
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        with _windows_exclusive_lock(path):
+            yield
+        return
+
+    import fcntl
+    # A contender could open the previous inode just before it is unlinked.
+    # Validate that the locked inode is still the one at the public path.
+    # Unlink only while holding its lock, after the protected work is finished.
+    while True:
+        with path.open('a+b') as stream:
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise RuntimeError(f'Уже выполняется другая операция: {path.parent}') from exc
-        locked = True
-        yield
-    finally:
-        try:
-            if locked:
-                if os.name == 'nt':
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        finally:
-            stream.close()
+            try:
+                try:
+                    current = path.stat()
+                except FileNotFoundError:
+                    continue
+                if not os.path.samestat(os.fstat(stream.fileno()), current):
+                    continue
+                try:
+                    yield
+                finally:
+                    try:
+                        if os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                            path.unlink()
+                    except OSError:
+                        pass
+                return
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def guarded_run(function):

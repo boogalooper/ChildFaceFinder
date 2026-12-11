@@ -47,5 +47,5 @@ class WorkflowOptions:
             dest = Path(self.destination).expanduser().resolve()
             roots = [Path(photos).resolve()] + ([Path(references).resolve()] if references is not None else [])
             for root in roots:
-                if dest == root or dest in root.parents or root in dest.parents:
-                    raise ValueError('Папка результата должна находиться отдельно от папок съёмки и эталонов')
+                if dest == root or root in dest.parents:
+                    raise ValueError('Папка результата должна быть отдельно от исходников: не совпадать с папкой съёмки или эталонов и не находиться внутри них. Родительскую папку выбирать можно.')

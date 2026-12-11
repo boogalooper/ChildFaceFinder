@@ -17,8 +17,13 @@ from collector import CollectorSummary, collect_from_csv
 from engine import CancelledError, ChildFaceFinder, Settings
 from image_loader import cleanup_stale_temp_dirs
 from user_settings import load_user_settings, save_user_settings
+from preference_path import resolve_personal_path
+from search_profiles import SEARCH_MODES, saved_search_mode
 
 APP_TITLE = "Child Face Finder — поиск людей на фотографиях"
+
+PREFERENCE_MODES = {"Публичная FBP": "public", "Моя модель": "personal",
+                    "Публичная FBP + моя модель": "combined", "Только технический отбор": "off"}
 
 QUALITY_PRESETS = {
     "Мягкий": dict(
@@ -68,11 +73,7 @@ QUALITY_PRESETS = {
     ),
 }
 
-SEARCH_MODES = {
-    "Быстрый": dict(tile_enabled=False, tile_size=1400, tile_overlap=0.18, tile_trigger_px=1600, rescue_detector_threshold=0.12, rescue_max_candidates=40),
-    "Улучшенный": dict(tile_enabled=True, tile_size=1400, tile_overlap=0.20, tile_trigger_px=1600, rescue_detector_threshold=0.10, rescue_max_candidates=80),
-    "Максимальный": dict(tile_enabled=True, tile_size=1000, tile_overlap=0.24, tile_trigger_px=1200, rescue_detector_threshold=0.08, rescue_max_candidates=120),
-}
+
 
 
 def _saved_int(values: dict, key: str, default: int, low: int, high: int) -> int:
@@ -170,7 +171,7 @@ class App(tk.Tk):
         self.photos_var = tk.StringVar(value=str(saved.get("photo_folder", "")))
         self.output_var = tk.StringVar(value=str(saved.get("output_csv", "")))
 
-        self.search_mode_var = tk.StringVar(value=str(saved.get("search_mode", "Улучшенный")))
+        self.search_mode_var = tk.StringVar(value=saved_search_mode(saved))
         self.detector_threshold_var = tk.StringVar(value=str(saved.get("detector_threshold", "0.18")))
         self.quality_preset_var = tk.StringVar(value=str(saved.get("quality_preset", "Нормальный")))
         self.threshold_var = tk.StringVar(value=str(saved.get("match_threshold", "0.45")))
@@ -185,15 +186,23 @@ class App(tk.Tk):
 
         self.decode_workers_var = tk.IntVar(value=_saved_int(saved, "decode_workers", max(2, min(8, os.cpu_count() or 4)), 1, 32))
         self.inference_workers_var = tk.IntVar(value=_saved_int(saved, "gpu_sessions", 2, 1, 8))
+        self.gpu_memory_safe_mode_var = tk.BooleanVar(value=bool(saved.get("gpu_memory_safe_mode", True)))
+        self.gpu_memory_budget_gib_var = tk.IntVar(value=_saved_int(saved, "gpu_memory_budget_gib", 8, 4, 64))
+        self.cache_max_mib_var = tk.IntVar(value=_saved_int(saved, "cache_max_mib", 512, 64, 16384))
+        self.cache_days_var = tk.IntVar(value=_saved_int(saved, "cache_days", 30, 0, 3650))
         self.recursive_var = tk.BooleanVar(value=bool(saved.get("recursive", True)))
         self.require_gpu_var = tk.BooleanVar(value=bool(saved.get("require_gpu", True)))
         self.verbose_var = tk.BooleanVar(value=bool(saved.get("verbose", True)))
+        self.preference_path_var = tk.StringVar(value=saved.get("preference_path", ""))
+        saved_mode = saved.get("preference_mode", "personal" if self.preference_path_var.get() else "public")
+        self.preference_mode_var = tk.StringVar(value=next((k for k, v in PREFERENCE_MODES.items() if v == saved_mode), "Публичная FBP"))
+        self._autofill_personal_preference()
         self.best_series_var = tk.BooleanVar(value=bool(saved.get("select_best_series", False)))
         self.write_xmp_var = tk.BooleanVar(value=bool(saved.get("write_xmp_tags", False)))
         self.xmp_mark_best_var = tk.BooleanVar(value=bool(saved.get("xmp_mark_best", False)))
 
         if self.search_mode_var.get() not in SEARCH_MODES:
-            self.search_mode_var.set("Улучшенный")
+            self.search_mode_var.set("Стандартный")
         if self.quality_preset_var.get() not in QUALITY_PRESETS:
             self.quality_preset_var.set("Нормальный")
 
@@ -305,17 +314,25 @@ class App(tk.Tk):
         self.summary_vars['quality'].set('Включён' if self.filter_quality_var.get() else 'Выключен')
 
     def _browse_destination(self):
-        value = filedialog.askdirectory(title='Папка результата — отдельно от исходников')
+        value = filedialog.askdirectory(title='Папка для результатов')
         if value:
             self.destination_var.set(value)
+
+    def _autofill_personal_preference(self, event=None):
+        mode = PREFERENCE_MODES[self.preference_mode_var.get()]
+        path = resolve_personal_path(mode, self.preference_path_var.get())
+        if path != self.preference_path_var.get():
+            self.preference_path_var.set(path)
 
     def _open_settings(self):
         if self.worker and self.worker.is_alive():
             return
+        self._autofill_personal_preference()
         names = ('search_mode_var', 'detector_threshold_var', 'quality_preset_var', 'threshold_var', 'margin_var',
                  'closed_eyes_var', 'blur_var', 'pose_var', 'small_face_var', 'exposure_var', 'head_clip_var',
-                 'decode_workers_var', 'inference_workers_var', 'require_gpu_var', 'verbose_var',
-                 'filter_quality_var', 'detailed_csv_var', 'best_label_var')
+                 'decode_workers_var', 'inference_workers_var', 'gpu_memory_safe_mode_var', 'gpu_memory_budget_gib_var',
+                 'require_gpu_var', 'verbose_var', 'cache_max_mib_var', 'cache_days_var',
+                 'filter_quality_var', 'detailed_csv_var', 'best_label_var', 'preference_path_var', 'preference_mode_var')
         before = {name: getattr(self, name).get() for name in names}
         dialog = tk.Toplevel(self)
         dialog.withdraw()
@@ -335,12 +352,14 @@ class App(tk.Tk):
             ttk.Label(page, text=label).grid(row=row, column=0, sticky='w', padx=(0, 15), pady=7)
             widget = ttk.Combobox(page, textvariable=variable, values=values, state='readonly', width=24) if values else ttk.Entry(page, textvariable=variable, width=26)
             widget.grid(row=row, column=1, sticky='w', pady=7)
+            return widget
         page = pages['Распознавание']
-        field(page, 0, 'Поиск небольших лиц', self.search_mode_var, list(SEARCH_MODES))
+        field(page, 0, 'Глубина поиска', self.search_mode_var, list(SEARCH_MODES))
         field(page, 1, 'Порог обнаружения (0.05–0.80)', self.detector_threshold_var)
         field(page, 2, 'Порог совпадения (0.05–1.00)', self.threshold_var)
         field(page, 3, 'Отрыв от другого человека (0–0.50)', self.margin_var)
         ttk.Label(page, text='Меньше порог совпадения — строже распознавание.\nСомнительные лица не получают чужое имя. Рекомендуемые значения подходят для первого запуска.', wraplength=670).grid(row=4, column=0, columnspan=2, sticky='w', pady=14)
+        ttk.Label(page, text='Быстрый — основной анализ без локального уточнения.\nСтандартный — локальное уточнение и поиск пропусков.\nУглублённый — поиск мелких лиц по фрагментам и больше попыток.\nМаксимальный — более мелкие фрагменты и расширенный лимит попыток.\nПороги совпадения и отбор качества не меняются. Локальное уточнение и поиск пропусков действуют в режиме эталонов.', wraplength=670, justify='left').grid(row=5, column=0, columnspan=2, sticky='w', pady=8)
         page = pages['Отбор кадров']
         field(page, 0, 'Строгость оценки качества', self.quality_preset_var, list(QUALITY_PRESETS))
         ttk.Checkbutton(page, text='Исключать неудачные кадры из CSV и папок людей', variable=self.filter_quality_var).grid(row=1, column=0, columnspan=2, sticky='w', pady=7)
@@ -350,12 +369,37 @@ class App(tk.Tk):
             ('Плохая экспозиция', self.exposure_var), ('Голова обрезана или близко к краю', self.head_clip_var)], start=2):
             ttk.Checkbutton(page, text=label, variable=variable).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
         ttk.Label(page, text='Этот отбор не влияет на список людей в XMP.\nПри включённом отборе неудачные кадры также не участвуют в выборе лучших.', wraplength=670).grid(row=8, column=0, columnspan=2, sticky='w', pady=12)
+        field(page, 9, 'Метод выбора лучшего дубля', self.preference_mode_var, list(PREFERENCE_MODES)).bind('<<ComboboxSelected>>', self._autofill_personal_preference)
+        field(page, 10, 'Личная модель лучшего дубля (.onnx)', self.preference_path_var)
+        def browse_preference():
+            path = filedialog.askopenfilename(parent=dialog, title='Личная модель Group Face Picker',
+                                              filetypes=[('ONNX', '*.onnx')])
+            if path:
+                self.preference_path_var.set(path)
+        ttk.Button(page, text='Выбрать…', command=browse_preference).grid(row=10, column=2, padx=4)
+        ttk.Button(page, text='Сбросить', command=lambda: self.preference_path_var.set('')).grid(row=10, column=3)
         page = pages['Производительность']
         field(page, 0, 'Потоки декодирования (1–32)', self.decode_workers_var)
-        field(page, 1, 'Параллельные GPU-сеансы (1–8)', self.inference_workers_var)
-        ttk.Checkbutton(page, text='Требовать NVIDIA CUDA', variable=self.require_gpu_var).grid(row=2, column=0, columnspan=2, sticky='w', pady=10)
-        ttk.Checkbutton(page, text='Подробный журнал по каждому фото', variable=self.verbose_var).grid(row=3, column=0, columnspan=2, sticky='w', pady=10)
-        ttk.Label(page, text='Для RTX 5090 начните с 2 GPU-сеансов. Увеличение числа потоков повышает расход памяти.', wraplength=660).grid(row=4, column=0, columnspan=2, sticky='w', pady=15)
+        field(page, 1, 'Максимум потоков InsightFace (1–8)', self.inference_workers_var)
+        ttk.Checkbutton(page, text='Безопасное управление VRAM', variable=self.gpu_memory_safe_mode_var).grid(row=2, column=0, columnspan=2, sticky='w', pady=3)
+        field(page, 3, 'Бюджет CUDA arena (ГиБ, 4–64)', self.gpu_memory_budget_gib_var)
+        ttk.Label(page, text='Защита учитывает свободную VRAM, ограничивает параллельность до 4 потоков, снижает её при нехватке памяти и постепенно восстанавливает. Бюджет не включает все расходы CUDA.', wraplength=660).grid(row=4, column=0, columnspan=2, sticky='w', pady=4)
+        ttk.Checkbutton(page, text='Требовать NVIDIA CUDA', variable=self.require_gpu_var).grid(row=5, column=0, columnspan=2, sticky='w', pady=3)
+        ttk.Checkbutton(page, text='Подробный журнал по каждому фото', variable=self.verbose_var).grid(row=6, column=0, columnspan=2, sticky='w', pady=3)
+        ttk.Separator(page).grid(row=7, column=0, columnspan=2, sticky='ew', pady=5)
+        field(page, 8, 'Лимит кэша (МиБ, 64–16384)', self.cache_max_mib_var)
+        field(page, 9, 'Удалять неиспользуемое через (дней)', self.cache_days_var)
+        ttk.Label(page, text='0 дней — без ограничения срока. Лимит размера действует всегда. Автоочистка при обработке.', wraplength=660).grid(row=10, column=0, columnspan=2, sticky='w', pady=4)
+        def clear_analysis_cache():
+            if not messagebox.askyesno('Кэш анализа', 'Удалить сохранённые результаты анализа? Фотографии и настройки не изменятся.', parent=dialog):
+                return
+            try:
+                from analysis_cache import clear_cache
+                count = clear_cache()
+                messagebox.showinfo('Кэш анализа', f'Удалено записей: {count}', parent=dialog)
+            except Exception as exc:
+                messagebox.showerror('Кэш анализа', str(exc), parent=dialog)
+        ttk.Button(page, text='Очистить кэш анализа', command=clear_analysis_cache).grid(row=11, column=0, columnspan=2, sticky='ew', pady=8)
         page = pages['Вывод и XMP']
         field(page, 0, 'Название метки лучшего кадра в Bridge', self.best_label_var)
         def label_from_xmp():
@@ -528,7 +572,7 @@ class App(tk.Tk):
         pass
 
     def _reset_recommended(self) -> None:
-        self.search_mode_var.set("Улучшенный")
+        self.search_mode_var.set("Стандартный")
         self.detector_threshold_var.set("0.18")
         self.quality_preset_var.set("Нормальный")
         self.threshold_var.set("0.45")
@@ -541,10 +585,16 @@ class App(tk.Tk):
         self.head_clip_var.set(True)
         self.decode_workers_var.set(max(2, min(8, os.cpu_count() or 4)))
         self.inference_workers_var.set(2)
+        self.gpu_memory_safe_mode_var.set(True)
+        self.gpu_memory_budget_gib_var.set(8)
+        self.cache_max_mib_var.set(512)
+        self.cache_days_var.set(30)
         self.require_gpu_var.set(True)
         self.verbose_var.set(True)
         self.filter_quality_var.set(self.scenario_var.get() == 'references')
         self.detailed_csv_var.set(False)
+        self.preference_mode_var.set("Публичная FBP")
+        self.preference_path_var.set("")
         self.best_label_var.set('Select')
         self.status_var.set("Восстановлены рекомендуемые значения")
 
@@ -562,7 +612,7 @@ class App(tk.Tk):
             "reference_folder": self.ref_var.get().strip(),
             "photo_folder": self.photos_var.get().strip(),
             "output_csv": self.output_var.get().strip(),
-            "search_mode": self.search_mode_var.get(),
+            "search_profile": self.search_mode_var.get(),
             "detector_threshold": self.detector_threshold_var.get(),
             "quality_preset": self.quality_preset_var.get(),
             "match_threshold": self.threshold_var.get(),
@@ -575,9 +625,15 @@ class App(tk.Tk):
             "reject_head_clipping": self.head_clip_var.get(),
             "decode_workers": int(self.decode_workers_var.get()),
             "gpu_sessions": int(self.inference_workers_var.get()),
+            "gpu_memory_safe_mode": self.gpu_memory_safe_mode_var.get(),
+            "gpu_memory_budget_gib": int(self.gpu_memory_budget_gib_var.get()),
+            "cache_max_mib": int(self.cache_max_mib_var.get()),
+            "cache_days": int(self.cache_days_var.get()),
             "recursive": self.recursive_var.get(),
             "require_gpu": self.require_gpu_var.get(),
             "verbose": self.verbose_var.get(),
+            "preference_mode": PREFERENCE_MODES[self.preference_mode_var.get()],
+            "preference_path": self.preference_path_var.get().strip(),
             "select_best_series": self.best_series_var.get(),
             "theme_mode": self.theme_var.get(),
             "write_xmp_tags": self.write_xmp_var.get(),
@@ -601,10 +657,12 @@ class App(tk.Tk):
         return number
 
     def _make_settings(self) -> Settings:
+        self._autofill_personal_preference()
         quality = QUALITY_PRESETS[self.quality_preset_var.get()]
         search = SEARCH_MODES[self.search_mode_var.get()]
         return Settings(
             workflow=self._workflow(),
+            search_depth=search["search_depth"],
             match_threshold=self._parse_float(self.threshold_var.get(), "Порог совпадения", 0.05, 1.0),
             ambiguity_margin=self._parse_float(self.margin_var.get(), "Отрыв от второй цели", 0.0, 0.5),
             detector_threshold=self._parse_float(self.detector_threshold_var.get(), "Порог детектора", 0.05, 0.8),
@@ -635,10 +693,16 @@ class App(tk.Tk):
             tile_trigger_px=search["tile_trigger_px"],
             decode_workers=max(1, min(32, int(self.decode_workers_var.get()))),
             inference_workers=max(1, min(8, int(self.inference_workers_var.get()))),
+            gpu_memory_safe_mode=self.gpu_memory_safe_mode_var.get(),
+            gpu_memory_budget_gib=max(4, min(64, int(self.gpu_memory_budget_gib_var.get()))),
+            cache_max_mib=max(64, min(16384, int(self.cache_max_mib_var.get()))),
+            cache_days=max(0, min(3650, int(self.cache_days_var.get()))),
             recursive=self.recursive_var.get(),
             require_gpu=self.require_gpu_var.get(),
             verbose_diagnostics=self.verbose_var.get(),
             select_best_series=self.best_series_var.get(),
+            preference_mode=PREFERENCE_MODES[self.preference_mode_var.get()],
+            preference_path=self.preference_path_var.get().strip(),
             write_xmp_tags=self.write_xmp_var.get(),
             xmp_mark_best=self.xmp_mark_best_var.get(),
         )

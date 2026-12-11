@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import copy
 import embedded_xmp
 from stage_progress import track
 import threading
@@ -41,6 +42,7 @@ class XmpExportSummary:
     failed_files: int = 0
     failed_photos: set[Path] = field(default_factory=set)
     errors: dict[Path, str] = field(default_factory=dict)
+    embedded_written: set[Path] = field(default_factory=set)
 
 
 class XmpMetadataWriter:
@@ -205,9 +207,33 @@ class XmpMetadataWriter:
         return changed
 
     @classmethod
+    def _people_values(cls, root):
+        """Compare unordered plain keyword bags, not XML layout. Complex RDF
+        falls back to the original conservative XML comparison."""
+        result = []
+        for tag in (f"{{{DC_NS}}}subject", f"{{{LR_NS}}}hierarchicalSubject",
+                    f"{{{IPTC_NS}}}PersonInImage", f"{{{CFF_NS}}}People"):
+            desc = cls._description(root, tag)
+            node = desc.find(tag)
+            if tag in desc.attrib:
+                return None
+            if node is None:
+                result.append(())
+                continue
+            bag = node.find(f"{{{RDF_NS}}}Bag")
+            if (node.attrib or (node.text or '').strip() or bag is None or len(node) != 1
+                    or bag.attrib or (bag.text or '').strip() or any(
+                    li.tag != f"{{{RDF_NS}}}li" or li.attrib or len(li) or (li.tail or '').strip()
+                    for li in bag)):
+                return None
+            result.append(tuple(sorted(li.text or '' for li in bag)))
+        return tuple(result)
+
+    @classmethod
     def _sync_people(cls, tree, people):
-        root = tree.getroot()
+        root = copy.deepcopy(tree.getroot())
         before = ET.tostring(root)
+        previous_values = cls._people_values(root)
         subject_tag, hierarchy_tag = f"{{{DC_NS}}}subject", f"{{{LR_NS}}}hierarchicalSubject"
         person_tag, owned_tag = f"{{{IPTC_NS}}}PersonInImage", f"{{{CFF_NS}}}People"
         old = set()
@@ -239,7 +265,13 @@ class XmpMetadataWriter:
             if values:
                 bag, current = cls._bag_values(cls._description(root, tag), tag)
                 cls._append_unique(bag, current, values)
-        return ET.tostring(root) != before
+        current_values = cls._people_values(root)
+        if previous_values is not None and current_values == previous_values:
+            return False
+        if ET.tostring(root) == before:
+            return False
+        tree._setroot(root)
+        return True
 
     @classmethod
     def _sync_label(cls, tree, label):
@@ -249,6 +281,18 @@ class XmpMetadataWriter:
         rdf = root if root.tag == f"{{{RDF_NS}}}RDF" else root.find(f"{{{RDF_NS}}}RDF")
         if rdf is None:
             raise ValueError('Некорректный XMP: отсутствует RDF')
+        values = []
+        simple = True
+        for desc in rdf.findall(f"{{{RDF_NS}}}Description"):
+            if desc.get(f"{{{RDF_NS}}}about", ''):
+                continue
+            if tag in desc.attrib:
+                values.append(desc.attrib[tag])
+            for node in desc.findall(tag):
+                simple &= not node.attrib and len(node) == 0
+                values.append(node.text or '')
+        if simple and values == ([label] if label else []):
+            return False
         # Change only the label of this image, never nested region descriptions.
         for desc in rdf.findall(f"{{{RDF_NS}}}Description"):
             if desc.get(f"{{{RDF_NS}}}about", ''):
@@ -332,8 +376,10 @@ class XmpMetadataWriter:
                 continue
             people = people_by_photo.get(image_path, set())
             try:
-                digest = embedded_xmp.fingerprint(image_path, check_cancel) if image_path in embedded else None
-                before = embedded_xmp.read(image_path) if image_path in embedded else file_snapshot(xmp_path)
+                if image_path in embedded:
+                    before, digest = embedded_xmp.read_snapshot(image_path, check_cancel)
+                else:
+                    before, digest = file_snapshot(xmp_path), None
                 tree = self._load_tree(xmp_path, before)
                 renamed = False
                 # Only explicit anonymous-catalog aliases are migrated. Named
@@ -365,6 +411,7 @@ class XmpMetadataWriter:
                 if image_path in embedded:
                     packet = ET.tostring(tree.getroot(), encoding="utf-8", xml_declaration=True)
                     embedded_xmp.write(image_path, packet, digest, check_cancel)
+                    summary.embedded_written.add(image_path)
                 else:
                     self._write_atomic(tree, xmp_path, expected=before, check_cancel=check_cancel)
                 summary.written_files += 1
