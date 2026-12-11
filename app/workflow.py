@@ -31,8 +31,13 @@ class WorkflowOptions:
             raise ValueError('Для поиска по эталонам укажите папку эталонных фотографий')
         if self.scenario == 'discover' and references is not None:
             raise ValueError('В режиме поиска уникальных лиц папка эталонов не используется')
-        if references is not None and Path(references).resolve() == Path(photos).resolve():
-            raise ValueError('Папки эталонов и съёмки должны различаться')
+        if references is not None:
+            refs_root = Path(references).expanduser().resolve()
+            photos_root = Path(photos).expanduser().resolve()
+            if refs_root == photos_root:
+                raise ValueError('Папки эталонов и съёмки должны различаться')
+            if refs_root in photos_root.parents:
+                raise ValueError('Папка эталонов не должна содержать папку съёмки')
         if self.xmp_enabled and not (self.write_people or self.best_frames):
             raise ValueError('Выберите действие с XMP: люди и/или цветовые метки лучших кадров')
         if self.output == 'analysis' and not (self.people_enabled or self.labels_enabled):

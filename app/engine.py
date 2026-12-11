@@ -43,6 +43,17 @@ LEADING_REFERENCE_NUMBER = re.compile(r"^\s*\d+\s+(.+?)\s*$")
 LEADING_REFERENCE_LETTER = re.compile(r"^\s*[A-Z]\s+(.+?)\s*$")
 
 
+# Headers also identify our own obsolete companion reports before removal.
+CSV_BEST_HEADER = [
+    "Идентификатор цели", "номер фото с этой целью", "Исходный файл",
+    "Серия", "Кадров в серии", "Best score", "Cosine distance",
+    "Резкость лица", "Открытость глаз", "Pose score", "Источник", "Оценка модели дублей",
+]
+CSV_UNCONFIRMED_HEADER = ['Идентификатор цели', 'Статус', 'Номер фото', 'Исходный файл', 'Лицо (x1,y1,x2,y2)']
+CSV_REJECTED_HEADER = ["Идентификатор цели", "номер фото", "Исходный файл", "Причина", "Cosine distance", "Источник"]
+CSV_REVIEW_HEADER = ["номер фото", "Исходный файл", "Лучший кандидат", "Distance", "Второй кандидат", "Distance 2", "Причина", "Источник", "Лицо (x1,y1,x2,y2)", "Статус"]
+
+
 @dataclass(slots=True)
 class Settings:
     workflow: WorkflowOptions | None = None
@@ -2031,6 +2042,32 @@ class ChildFaceFinder:
                     self._check_cancel()
                     writer.writerow(row)
 
+    def _remove_obsolete_csv(self, output_csv: Path, active: set[Path | None]) -> None:
+        # Called only after all requested CSV files have been written successfully.
+        for suffix, header in (('_best', CSV_BEST_HEADER), ('_unconfirmed', CSV_UNCONFIRMED_HEADER),
+                               ('_rejected', CSV_REJECTED_HEADER), ('_review', CSV_REVIEW_HEADER)):
+            path = output_csv.with_name(output_csv.stem + suffix + '.csv')
+            if path in active:
+                continue
+            self._check_cancel()
+            try:
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    self.log(f'CSV: оставлен посторонний файл или ссылка: {path}')
+                    continue
+                with path.open('r', encoding='utf-8-sig', newline='') as stream:
+                    actual = next(csv.reader(stream, delimiter=';'), None)
+                if actual != header:
+                    self.log(f'CSV: оставлен файл с неизвестным форматом: {path}')
+                    continue
+                path.unlink()
+                self.log(f'CSV: удалён неактуальный отчёт: {path}')
+            except FileNotFoundError:
+                pass
+            except (UnicodeError, csv.Error):
+                self.log(f'CSV: оставлен файл с неизвестным форматом: {path}')
+            except OSError as exc:
+                raise RuntimeError(f'Не удалось удалить неактуальный CSV {path}. Закройте файл и повторите обработку: {exc}') from exc
+
     @guarded_run
     def run(self, references_dir: Path | None, photos_dir: Path, output_csv: Path | None) -> RunSummary:
         try:
@@ -2046,7 +2083,7 @@ class ChildFaceFinder:
             self.log(f"Время этапа — {name}: {now - stage_started:.3f} с")
             stage_started = now
 
-        self.log("Алгоритм распознавания: identity-refinement-4.13")
+        self.log("Алгоритм распознавания: identity-refinement-4.13.1")
         self.log(f"Глубина поиска: {getattr(self.settings, 'search_depth', 'standard')}")
         self._check_cancel()
         workflow = getattr(self.settings, 'workflow', None)
@@ -2544,11 +2581,7 @@ class ChildFaceFinder:
                     best_csv = output_csv.with_name(output_csv.stem + "_best.csv")
                     self._write_csv_atomic(
                         best_csv,
-                        [
-                            "Идентификатор цели", "номер фото с этой целью", "Исходный файл",
-                            "Серия", "Кадров в серии", "Best score", "Cosine distance",
-                            "Резкость лица", "Открытость глаз", "Pose score", "Источник", "Оценка модели дублей",
-                        ],
+                        CSV_BEST_HEADER,
                         best_rows,
                     )
                 best_series_count = len(best_rows)
@@ -2600,7 +2633,7 @@ class ChildFaceFinder:
                     # tentative observations this time; do not leave stale IDs.
                     if provisional_rows or provisional_csv.exists():
                         self._write_csv_atomic(provisional_csv,
-                            ['Идентификатор цели', 'Статус', 'Номер фото', 'Исходный файл', 'Лицо (x1,y1,x2,y2)'],
+                            CSV_UNCONFIRMED_HEADER,
                             sorted(provisional_rows, key=lambda row: (row[0].casefold(), row[3].casefold())))
                     else:
                         provisional_csv = None
@@ -2615,9 +2648,10 @@ class ChildFaceFinder:
                     rejected_csv = output_csv.with_name(output_csv.stem + "_rejected.csv")
                     review_csv = output_csv.with_name(output_csv.stem + "_review.csv")
                     self._write_csv_atomic(rejected_csv,
-                        ["Идентификатор цели", "номер фото", "Исходный файл", "Причина", "Cosine distance", "Источник"], rejected_rows)
+                        CSV_REJECTED_HEADER, rejected_rows)
                     self._write_csv_atomic(review_csv,
-                        ["номер фото", "Исходный файл", "Лучший кандидат", "Distance", "Второй кандидат", "Distance 2", "Причина", "Источник", "Лицо (x1,y1,x2,y2)", "Статус"], reviews)
+                        CSV_REVIEW_HEADER, reviews)
+                self._remove_obsolete_csv(output_csv, {best_csv, provisional_csv, rejected_csv, review_csv})
             stage_done("Запись CSV")
             transfer_summary = None
             if workflow is not None and workflow.output == 'folders':

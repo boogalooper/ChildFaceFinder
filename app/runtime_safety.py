@@ -156,7 +156,7 @@ def guarded_run(function):
             if not isinstance(value, int) or not 1 <= value <= 32:
                 raise ValueError(f'Некорректное число потоков {name}: {value}')
         outputs = [output_csv] + [output_csv.with_name(output_csv.stem + suffix + '.csv')
-                                 for suffix in ('_rejected', '_review', '_best')] if output_csv is not None else []
+                                 for suffix in ('_rejected', '_review', '_best', '_unconfirmed')] if output_csv is not None else []
         with ExitStack() as stack:
             stack.enter_context(exclusive_lock(photos_dir / '.ChildFaceFinder.lock'))
             if workflow is not None and workflow.output == 'folders':
