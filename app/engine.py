@@ -25,6 +25,7 @@ from model_setup import INSIGHTFACE_ROOT, MODEL_NAME, MODEL_DIR, ensure_antelope
 from analysis_cache import AnalysisCache, cache_path, file_stamp, pixel_hash, signature
 from metadata_writer import XmpMetadataWriter
 from runtime_safety import atomic_path, guarded_run
+from processing_settings import CancelledError, Settings
 from workflow import WorkflowOptions
 from file_output import export_people
 from identity_catalog import assign_identities, recognition_issues, unique_photo_matches, resolve_reference_conflicts
@@ -52,72 +53,6 @@ CSV_BEST_HEADER = [
 CSV_UNCONFIRMED_HEADER = ['Идентификатор цели', 'Статус', 'Номер фото', 'Исходный файл', 'Лицо (x1,y1,x2,y2)']
 CSV_REJECTED_HEADER = ["Идентификатор цели", "номер фото", "Исходный файл", "Причина", "Cosine distance", "Источник"]
 CSV_REVIEW_HEADER = ["номер фото", "Исходный файл", "Лучший кандидат", "Distance", "Второй кандидат", "Distance 2", "Причина", "Источник", "Лицо (x1,y1,x2,y2)", "Статус"]
-
-
-@dataclass(slots=True)
-class Settings:
-    workflow: WorkflowOptions | None = None
-    match_threshold: float = 0.45
-    ambiguity_margin: float = 0.04
-    detector_threshold: float = 0.18
-    rescue_detector_threshold: float = 0.10
-    rescue_max_candidates: int = 80
-    recognition_batch_size: int = 64
-
-    min_face_px: int = 45
-    max_yaw: float = 45.0
-    max_pitch: float = 35.0
-    max_roll: float = 35.0
-    eye_ratio_min: float = 0.105
-    blur_threshold: float = 45.0
-    max_clipped_fraction: float = 0.55
-
-    reject_closed_eyes: bool = True
-    reject_blur: bool = True
-    reject_pose: bool = True
-    reject_small_face: bool = True
-    reject_exposure: bool = False
-    reject_head_clipping: bool = True
-    head_top_margin_ratio: float = 0.18
-    head_side_margin_ratio: float = 0.07
-    chin_margin_ratio: float = 0.03
-
-    # Дополнительная композиционная зона у реальной границы кадра.
-    # Она масштабируется по доле кадра, занимаемой bbox лица: маленькому лицу
-    # требуется больший относительный отступ, крупному портрету — меньший.
-    edge_guard_base_ratio: float = 0.020
-    edge_guard_min_ratio: float = 0.008
-    edge_guard_max_ratio: float = 0.050
-    edge_guard_reference_face_area: float = 0.015
-    edge_guard_size_exponent: float = 0.50
-
-    tile_enabled: bool = True
-    tile_size: int = 2200
-    tile_overlap: float = 0.18
-    tile_trigger_px: int = 1800
-    nms_iou_threshold: float = 0.35
-
-    decode_workers: int = max(2, min(8, os.cpu_count() or 4))
-    inference_workers: int = 2
-    recursive: bool = True
-    require_gpu: bool = True
-    verbose_diagnostics: bool = True
-
-    select_best_series: bool = False
-    write_xmp_tags: bool = False
-    xmp_mark_best: bool = False
-    series_max_gap_seconds: float = 12.0
-    series_max_filename_gap: int = 5
-
-    reference_min_det_score: float = 0.45
-    reference_consistency_warn: float = 0.55
-    preference_path: str = ""
-    preference_mode: str = "public"
-    cache_max_mib: int = 512
-    cache_days: int = 30
-    search_depth: str = "standard"
-    gpu_memory_safe_mode: bool = True
-    gpu_memory_budget_gib: int = 8
 
 
 @dataclass(slots=True)
@@ -202,12 +137,11 @@ class RunSummary:
     discovery_status: bool = False
     rare_people: int = 0
     unconfirmed_people: int = 0
+    ignored_group_faces: int = 0
+    identity_review_photos: int = 0
+    ignored_quality_faces: int = 0
     provisional_faces: int = 0
     provisional_csv: Path | None = None
-
-
-class CancelledError(RuntimeError):
-    pass
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -1124,11 +1058,12 @@ class ChildFaceFinder:
         settings: Settings,
         log: Callable[[str], None] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
+        *, cancel_event: threading.Event | None = None,
     ):
         self.settings = settings
         self.log = log or (lambda _: None)
         self.progress = progress or (lambda _a, _b, _c: None)
-        self.cancel_event = threading.Event()
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self.engine = FaceEngine(settings, self.log, self._check_cancel)
 
     def cancel(self) -> None:
@@ -1978,60 +1913,6 @@ class ChildFaceFinder:
         self.log(f'Пропущенные лица: определено={len(recovered)}; ' + '; '.join(f'{k}={v}' for k,v in sorted(rejected.items())))
         return recovered
 
-    def _refresh_written_cache(self, analyses, written, temp_dir):
-        if not written:
-            return
-        stamps = {a.path: getattr(a, 'source_stamp', None) for a in analyses}
-        cache = None
-        updated = checked = 0
-        try:
-            key = signature(self.settings, self.engine, False, MODEL_DIR)
-            if not key:
-                return
-            cache = AnalysisCache(cache_path(), key, self.log, self.settings.cache_max_mib * 1048576, self.settings.cache_days)
-            if cache.db is None:
-                return
-            candidates = []
-            for path in sorted(written, key=str):
-                self._check_cancel()
-                old, new = stamps.get(path), file_stamp(path)
-                if not old or not new or old == new:
-                    continue
-                if cache.db.execute('SELECT 1 FROM analyses WHERE path=? AND stamp=? LIMIT 1',
-                                    (cache.path_key(path), old)).fetchone():
-                    candidates.append((path, old, new))
-            def verify(item):
-                path, old, new = item
-                self._check_cancel()
-                try:
-                    if file_stamp(path) != new:
-                        return None
-                    return pixel_hash(decode_image(path, temp_dir))
-                except CancelledError:
-                    raise
-                except Exception as exc:
-                    self.log(f'Кэш после XMP: {path.name}: {exc}')
-                    return None
-            # A bounded group of parallel decodes, no full images retained.
-            workers = max(1, min(8, self.settings.decode_workers))
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='cff-cache-verify') as executor:
-                for start in range(0, len(candidates), workers):
-                    batch = candidates[start:start+workers]
-                    for index, ((path, old, new), pixels) in enumerate(zip(batch, executor.map(verify, batch)), start+1):
-                        self._check_cancel()
-                        if pixels is not None and file_stamp(path) == new:
-                            checked += 1
-                            updated += cache.refresh_pixels(path, old, new, pixels)
-                        self.progress(index, len(candidates), f'Проверка кэша после XMP: {path.name}')
-        except CancelledError:
-            raise
-        except Exception as exc:
-            self.log(f'Кэш после XMP: обновление пропущено ({exc})')
-        finally:
-            if cache:
-                cache.close(report=False)
-            self.log(f'Кэш после XMP: проверено файлов={checked}; обновлено записей={updated}')
-
     def _write_csv_atomic(self, path: Path, header: list[str], rows: list[list[object]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with atomic_path(path) as temp:
@@ -2083,7 +1964,7 @@ class ChildFaceFinder:
             self.log(f"Время этапа — {name}: {now - stage_started:.3f} с")
             stage_started = now
 
-        self.log("Алгоритм распознавания: identity-refinement-4.13.1")
+        self.log("Алгоритм распознавания: identity-refinement-4.21")
         self.log(f"Глубина поиска: {getattr(self.settings, 'search_depth', 'standard')}")
         self._check_cancel()
         workflow = getattr(self.settings, 'workflow', None)
@@ -2172,6 +2053,7 @@ class ChildFaceFinder:
             discovery_details = {}
             discovery_statuses = {}
             discovery_status_reasons = {}
+            ignored_discovery_faces = set()
             if references is None:
                 def check_cancel():
                     if self.cancel_event.is_set():
@@ -2186,7 +2068,8 @@ class ChildFaceFinder:
                     blur_threshold=self.settings.blur_threshold,
                     log=self.log,
                     galleries_out=galleries,
-                    production_average=True,
+                    production_average=True, ignored_out=ignored_discovery_faces,
+                    reject_blur=getattr(self.settings, 'reject_blur', True),
                     status_out=discovery_statuses if workflow is not None else None,
                     status_reasons_out=discovery_status_reasons,
                     max_gap_seconds=getattr(self.settings, "series_max_gap_seconds", 12.),
@@ -2298,6 +2181,7 @@ class ChildFaceFinder:
                 for a in sorted(failed_analyses, key=lambda a: str(a.path))
             ]
             recovered = 0
+            ignored_group_faces = 0
             identified_faces = 0
             detected_faces = sum(len(analysis.faces) for analysis in analyses)
 
@@ -2415,6 +2299,29 @@ class ChildFaceFinder:
             self.engine.release_models()
             stage_done("Освобождение моделей")
 
+            export_names = {}
+            if workflow is not None and references_dir is None:
+                photos_per_id = defaultdict(set)
+                for analysis in analyses:
+                    self._check_cancel()
+                    ids = [(final_details[id(f)][0], f) for f in analysis.faces
+                           if id(f) not in ignored_discovery_faces and final_details[id(f)][0] is not None]
+                    selected = any(discovery_statuses[name] == 'confirmed'
+                                   and (not workflow.filter_quality or not f.quality_reasons) for name, f in ids)
+                    for name, _ in ids:
+                        if discovery_statuses[name] == 'confirmed' or not selected:
+                            photos_per_id[name].add(analysis.path)
+                ordered = sorted(photos_per_id, key=lambda n: (
+                    discovery_statuses[n] != 'confirmed', -len(photos_per_id[n]), n))
+                for number, name in enumerate(ordered, 1):
+                    export_names[name] = f'Лицо_{number:03d}'
+                    self.log(f'Каталог {name} → вывод {export_names[name]}; фотографий={len(photos_per_id[name])}')
+
+            def output_text(text):
+                if not text or not export_names:
+                    return text
+                return re.sub(r'Лицо_\d+', lambda m: export_names.get(m[0], 'ID каталога ' + m[0]), text)
+
             for analysis_index, analysis in enumerate(track(analyses, self.progress, "Уточнение совпадений и отбор", lambda a: a.path.name)):
                 try:
                     relative_path = analysis.path.relative_to(photos_dir).as_posix()
@@ -2424,16 +2331,30 @@ class ChildFaceFinder:
                 per_photo_accept: dict[str, tuple[float, str, FaceRecord]] = {}
                 per_photo_reject: dict[str, tuple[float, str, str]] = {}
                 review_for_photo: list[list[object]] = []
+                selected_group = False
+                if workflow is not None and len(analysis.faces) > 1:
+                    for member in analysis.faces:
+                        member_id = final_details[id(member)][0]
+                        if (member_id is not None and id(member) not in ignored_discovery_faces
+                                and discovery_statuses.get(member_id, 'confirmed') == 'confirmed'
+                                and (not workflow.filter_quality or not member.quality_reasons)):
+                            selected_group = True
+                            break
 
                 for face in analysis.faces:
                     self._check_cancel()
                     info = final_details[id(face)]
                     person_id, best_id, dist, second_id, second_dist, match_problem = info
+                    if id(face) in ignored_discovery_faces:
+                        continue
                     recovered_by_anchor = id(face) in recovered_faces
                     if recovered_by_anchor and person_id is not None and id(face) not in refinement_sources:
                         recovered += 1
                     status = discovery_statuses.get(person_id, 'confirmed')
                     provisional = person_id is not None and status != 'confirmed'
+                    if selected_group and (person_id is None or provisional):
+                        ignored_group_faces += 1
+                        continue
                     status_text = {'rare': 'редкий ID (два опорных кадра)',
                                    'unconfirmed': 'неподтверждённый ID'}.get(status, '')
                     if status == 'unconfirmed' and discovery_status_reasons.get(person_id):
@@ -2442,6 +2363,13 @@ class ChildFaceFinder:
                             (provisional or (person_id is None and not recognition_issues(
                                 face, min_face_px=self.settings.min_face_px, blur_threshold=self.settings.blur_threshold)))):
                         identity_review_photos.add(analysis.path)
+                        if person_id is None:
+                            provisional_rows.append(['', 'лицо без подтверждённого совпадения',
+                                                     photo_id, relative_path, ','.join(map(str, face.bbox))])
+                    if export_names:
+                        best_id, second_id = output_text(best_id), output_text(second_id)
+                        match_problem, status_text = output_text(match_problem), output_text(status_text)
+                    output_id = export_names.get(person_id, person_id)
                     if person_id is None or match_problem or provisional:
                         review_for_photo.append([
                             photo_id, relative_path, best_id,
@@ -2458,12 +2386,13 @@ class ChildFaceFinder:
                     identified_faces += 1
                     if provisional:
                         prefix = 'Редкое_' if status == 'rare' else 'Неподтверждённое_'
-                        provisional_people[analysis.path].add(prefix + person_id)
+                        provisional_people[analysis.path].add(prefix + output_id)
                         provisional_ids.add(person_id)
                         provisional_faces += 1
-                        provisional_rows.append([person_id, status_text, photo_id, relative_path,
+                        provisional_rows.append([output_id, status_text, photo_id, relative_path,
                                                  ','.join(str(v) for v in face.bbox)])
                         continue  # never enter selection, regular CSV or transfer
+                    person_id = output_id
                     metadata_people[analysis.path].add(person_id)
                     match_source = refinement_sources.get(id(face), "session-anchor" if recovered_by_anchor else face.source)
                     identity_details[(person_id, relative_path)] = (dist, refinement_sources.get(id(face), face.source), face, analysis.path)
@@ -2495,8 +2424,8 @@ class ChildFaceFinder:
                 reviews.extend(review_for_photo)
                 if self.settings.verbose_diagnostics:
                     self.log(
-                        f"{analysis.path.name}: результат={len(per_photo_accept)}; "
-                        f"отбраковано={len(per_photo_reject)}; review={len(review_for_photo)}"
+                        f"{analysis.path.name}: совпадений, прошедших проверку качества={len(per_photo_accept)}; "
+                        f"отклонено по качеству={len(per_photo_reject)}; диагностических записей={len(review_for_photo)}"
                     )
 
             if recovered:
@@ -2607,6 +2536,7 @@ class ChildFaceFinder:
                     preserve_photos={a.path for a in failed_analyses},
                     check_cancel=self._check_cancel,
                     **(dict(sync_people=True, write_people=workflow.people_enabled,
+                            sync_discovery_ids=references_dir is None,
                             sync_labels=workflow.labels_enabled, best_label=workflow.best_label.strip(),
                             legacy_best=False, review_photos=identity_review_photos) if workflow is not None else {}),
                     rename_people={name.replace("Лицо_", "Ребёнок_", 1): name
@@ -2622,9 +2552,6 @@ class ChildFaceFinder:
                 )
 
             stage_done("Запись XMP")
-            if xmp_enabled and xmp_summary.embedded_written:
-                self._refresh_written_cache(analyses, xmp_summary.embedded_written, temp_dir)
-                stage_done("Проверка пикселей и актуализация кэша после XMP")
             provisional_csv = None
             if csv_enabled:
                 if references_dir is None and workflow is not None:
@@ -2678,18 +2605,21 @@ class ChildFaceFinder:
         found_people = len({person for people in metadata_people.values() for person in people})
         review_photos = len({row[1] for row in reviews})
         self.log(f"Распознавание: людей={found_people}; лиц обнаружено={detected_faces}; "
-                 f"определено={identified_faces}; не определено={detected_faces - identified_faces}; "
-                 f"фото для проверки={review_photos}." + (f" Отчёт: {review_csv}" if review_csv else " Подробности в журнале."))
+                 f"определено={identified_faces}; не определено={detected_faces - identified_faces - len(ignored_discovery_faces) - ignored_group_faces}; "
+                 f"фотографий с диагностическими записями={review_photos}." + (f" Отчёт: {review_csv}" if review_csv else " Подробности в журнале."))
         return RunSummary(
             detected_faces=detected_faces,
             identified_faces=identified_faces,
-            unidentified_faces=detected_faces - identified_faces,
+            unidentified_faces=detected_faces - identified_faces - len(ignored_discovery_faces) - ignored_group_faces,
             found_people=found_people,
             review_photos=review_photos,
+            identity_review_photos=len(identity_review_photos),
             discovery_status=references_dir is None and workflow is not None,
             rare_people=sum(discovery_statuses[n] == 'rare' for n in provisional_ids),
             unconfirmed_people=sum(discovery_statuses[n] == 'unconfirmed' for n in provisional_ids),
             provisional_faces=provisional_faces,
+            ignored_quality_faces=len(ignored_discovery_faces),
+            ignored_group_faces=ignored_group_faces,
             provisional_csv=provisional_csv,
             reference_ids=len(references.person_ids),
             reference_files=references.file_count,

@@ -141,34 +141,23 @@ def test_size_limit_keeps_most_recent_entries(engine_module,tmp_path):
     c.close()
 
 
-def test_refresh_after_xmp_validates_pixels_and_updates_all_signatures(engine_module,monkeypatch,tmp_path):
-    e=engine_module
-    db=tmp_path/'cache.sqlite3'
-    monkeypatch.setattr(e,'cache_path',lambda:db)
-    monkeypatch.setattr(e,'signature',lambda *args:'sig')
-    image=np.zeros((2,2,3),dtype=np.uint8)
-    original=ac.pixel_hash(image)
-    photos=[tmp_path/'same.jpg',tmp_path/'changed.jpg']
-    analyses=[]
-    c=ac.AnalysisCache(db,'sig',lambda _:None)
-    for p in photos:
-        p.write_bytes(b'original')
-        old=ac.file_stamp(p)
-        a=e.ImageAnalysis(p,[face(e)],image_size=(2,2),source_stamp=old)
-        analyses.append(a)
-        for sig in ('sig','sig:local-v1:1,2,3,4'):
-            c.key=sig;c.put(p,old,original,a)
-        p.write_bytes(b'new metadata or new pixels')
-    c.close()
-    monkeypatch.setattr(e,'decode_image',lambda path,*args:image.copy() if path==photos[0] else image+1)
-    runner=e.ChildFaceFinder(e.Settings())
-    runner._refresh_written_cache(analyses,set(photos),tmp_path)
-    c=ac.AnalysisCache(db,'sig',lambda _:None)
-    for sig in ('sig','sig:local-v1:1,2,3,4'):
-        c.key=sig
-        assert c.get(photos[0],ac.file_stamp(photos[0]),None,e.ImageAnalysis,e.FaceRecord) is not None
-        assert c.get(photos[1],ac.file_stamp(photos[1]),None,e.ImageAnalysis,e.FaceRecord) is None
-    c.close()
+def test_metadata_change_is_checked_on_next_cache_lookup(engine_module, tmp_path):
+    e = engine_module
+    path = tmp_path / 'photo.jpg'
+    path.write_bytes(b'original')
+    cache = ac.AnalysisCache(tmp_path / 'cache.sqlite3', 'sig', lambda _: None)
+    old = ac.file_stamp(path)
+    cache.put(path, old, 'same pixels', e.ImageAnalysis(path, [face(e)]))
+    path.write_bytes(b'original with updated metadata')
+    new = ac.file_stamp(path)
+    assert new != old
+    def lookup(pixels):
+        return cache.get(path, new, pixels, e.ImageAnalysis, e.FaceRecord)
+    assert lookup(None) is None
+    assert lookup('changed pixels') is None
+    assert lookup('same pixels') is not None
+    assert lookup(None) is not None
+    cache.close()
 
 
 def test_cache_only_pipeline_uses_current_entries_without_decoding(engine_module,monkeypatch,tmp_path):

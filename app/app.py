@@ -14,8 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from collector import CollectorSummary, collect_from_csv
-from engine import CancelledError, ChildFaceFinder, Settings
-from image_loader import cleanup_stale_temp_dirs
+from processing_settings import CancelledError, Settings
 from user_settings import load_user_settings, save_user_settings
 from preference_path import resolve_personal_path
 from search_profiles import SEARCH_MODES, saved_search_mode
@@ -159,7 +158,7 @@ class App(tk.Tk):
         self.log_lock = threading.Lock()
         self.events: queue.Queue[tuple] = queue.Queue()
         self.worker: threading.Thread | None = None
-        self.finder: ChildFaceFinder | None = None
+        self.analysis_cancel_event: threading.Event | None = None
         self.collector_cancel_event: threading.Event | None = None
         self.closing_after_cancel = False
 
@@ -198,7 +197,6 @@ class App(tk.Tk):
         self.preference_mode_var = tk.StringVar(value=next((k for k, v in PREFERENCE_MODES.items() if v == saved_mode), "Публичная FBP"))
         self._autofill_personal_preference()
         self.best_series_var = tk.BooleanVar(value=bool(saved.get("select_best_series", False)))
-        self.write_xmp_var = tk.BooleanVar(value=bool(saved.get("write_xmp_tags", False)))
         self.xmp_mark_best_var = tk.BooleanVar(value=bool(saved.get("xmp_mark_best", False)))
 
         if self.search_mode_var.get() not in SEARCH_MODES:
@@ -212,7 +210,6 @@ class App(tk.Tk):
         self.destination_var = tk.StringVar(value=saved.get('destination', ''))
         self.transfer_var = tk.StringVar(value=saved.get('transfer', 'copy'))
         self.xmp_enabled_var = tk.BooleanVar(value=bool(saved.get('xmp_enabled', saved.get('write_xmp_tags', False))))
-        self.write_xmp_var.set(bool(saved.get('write_people', True)))
         self.best_label_var = tk.StringVar(value=saved.get('best_label', 'Select'))
         self.filter_quality_var = tk.BooleanVar(value=bool(saved.get('filter_quality', self.scenario_var.get() == 'references')))
         self.detailed_csv_var = tk.BooleanVar(value=bool(saved.get('detailed_csv', False)))
@@ -235,11 +232,6 @@ class App(tk.Tk):
         self._build_ui()
         from theme_manager import ThemeManager
         self.theme_manager = ThemeManager(self)
-        removed_temp, failed_temp = cleanup_stale_temp_dirs()
-        if removed_temp:
-            self._append_log(f"TEMP: удалено оставшихся каталогов предыдущих запусков: {len(removed_temp)}")
-        for path, error in failed_temp:
-            self._append_log(f"TEMP: не удалось удалить {path}: {error}")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_events)
 
@@ -255,7 +247,7 @@ class App(tk.Tk):
         return WorkflowOptions(scenario=self.scenario_var.get(), output=self.output_mode_var.get(),
             destination=Path(self.destination_var.get()).expanduser().resolve() if self.destination_var.get().strip() else None,
             transfer=self.transfer_var.get(), xmp_enabled=self.xmp_enabled_var.get(),
-            write_people=self.write_xmp_var.get(), best_frames=self.best_series_var.get(),
+            best_frames=self.best_series_var.get(),
             best_label=self.best_label_var.get(), filter_quality=self.filter_quality_var.get(),
             detailed_csv=self.detailed_csv_var.get())
 
@@ -265,7 +257,7 @@ class App(tk.Tk):
         reference = self.scenario_var.get() == 'references'
         self.ref_row.grid() if reference else self.ref_row.grid_remove()
         self.scenario_hint.configure(text='Имена берутся из названий эталонных файлов.' if reference
-            else 'Эталоны не нужны. Найденные люди получат обозначения Лицо_0001, Лицо_0002…')
+            else 'Эталоны не нужны. Найденные люди получат обозначения Лицо_001, Лицо_002… по числу фотографий.')
         mode = self.output_mode_var.get()
         self.csv_row.grid() if mode == 'csv' else self.csv_row.grid_remove()
         self.folder_rows.grid() if mode == 'folders' else self.folder_rows.grid_remove()
@@ -273,7 +265,6 @@ class App(tk.Tk):
         self.transfer_hint.configure(text=('Оригиналы удаляются после проверки копий. ' if moving else 'Исходники остаются на месте; XMP копируются вместе с фото. ')
             + 'Групповой кадр — в папку каждого человека.')
         enabled = self.xmp_enabled_var.get()
-        active = enabled and (self.write_xmp_var.get() or self.best_series_var.get())
         if enabled and self.best_series_var.get():
             note = f'Метка лучшего кадра: «{self.best_label_var.get()}» (меняется в настройках). Прежние цветовые метки будут заменены.'
         elif enabled:
@@ -290,21 +281,18 @@ class App(tk.Tk):
             problem = 'Укажите файл CSV.'
         elif mode == 'folders' and not self.destination_var.get().strip():
             problem = 'Выберите отдельную папку результата.'
-        elif enabled and not active:
-            problem = 'Выберите, что записывать в XMP.'
-        elif mode == 'analysis' and not active:
-            problem = 'Для «Только анализ» включите людей и/или цветовые метки XMP.'
+        elif mode == 'analysis' and not enabled:
+            problem = 'Для «Только анализ» включите запись XMP.'
         elif enabled and self.best_series_var.get() and not self.best_label_var.get().strip():
             problem = 'Укажите название цветовой метки в настройках.'
         busy = bool(self.worker and self.worker.is_alive()) or getattr(self, '_starting', False)
         for widget in self._main_controls:
             widget.state(['disabled'] if busy else ['!disabled'])
-        self.people_check.state(['!disabled'] if enabled and not busy else ['disabled'])
         self.best_check.state(['!disabled'] if enabled and not busy else ['disabled'])
         self.start_btn.state(['disabled'] if problem or busy else ['!disabled'])
         action = ('Перемещение' if moving else 'Копирование') if mode == 'folders' else ('CSV' if mode == 'csv' else 'Только метаданные')
         metadata_actions = []
-        if enabled and self.write_xmp_var.get(): metadata_actions.append('имена')
+        if enabled: metadata_actions.append('имена')
         if enabled and self.best_series_var.get(): metadata_actions.append('цветовые метки')
         plan = ('По эталонам' if reference else 'Уникальные лица') + ' → ' + action + ' → ' + ('XMP: ' + ', '.join(metadata_actions) if metadata_actions else 'без изменения XMP')
         self.launch_hint.configure(text=problem or plan)
@@ -605,7 +593,6 @@ class App(tk.Tk):
             'destination': self.destination_var.get().strip(),
             'transfer': self.transfer_var.get(),
             'xmp_enabled': self.xmp_enabled_var.get(),
-            'write_people': self.write_xmp_var.get(),
             'best_label': self.best_label_var.get(),
             'filter_quality': self.filter_quality_var.get(),
             'detailed_csv': self.detailed_csv_var.get(),
@@ -636,7 +623,7 @@ class App(tk.Tk):
             "preference_path": self.preference_path_var.get().strip(),
             "select_best_series": self.best_series_var.get(),
             "theme_mode": self.theme_var.get(),
-            "write_xmp_tags": self.write_xmp_var.get(),
+            "write_xmp_tags": self.xmp_enabled_var.get(),
             "xmp_mark_best": self.xmp_mark_best_var.get(),
         }
 
@@ -703,7 +690,7 @@ class App(tk.Tk):
             select_best_series=self.best_series_var.get(),
             preference_mode=PREFERENCE_MODES[self.preference_mode_var.get()],
             preference_path=self.preference_path_var.get().strip(),
-            write_xmp_tags=self.write_xmp_var.get(),
+            write_xmp_tags=self.xmp_enabled_var.get(),
             xmp_mark_best=self.xmp_mark_best_var.get(),
         )
 
@@ -765,11 +752,15 @@ class App(tk.Tk):
         def progress(done: int, total: int, name: str) -> None:
             self.events.put(("progress", done, total, name))
 
-        self.finder = ChildFaceFinder(settings, log=log, progress=progress)
+        cancel_event = threading.Event()
+        self.analysis_cancel_event = cancel_event
 
         def task() -> None:
             try:
-                summary = self.finder.run(refs, photos, output)
+                from engine import ChildFaceFinder
+                finder = ChildFaceFinder(settings, log=log, progress=progress, cancel_event=cancel_event)
+                finder._check_cancel()
+                summary = finder.run(refs, photos, output)
                 log(f"Итог: {summary!r}")
                 self.events.put(("done", summary))
             except CancelledError as exc:
@@ -784,8 +775,8 @@ class App(tk.Tk):
         self._refresh_workflow()
 
     def _cancel(self) -> None:
-        if self.finder is not None:
-            self.finder.cancel()
+        if self.analysis_cancel_event is not None:
+            self.analysis_cancel_event.set()
             self.cancel_btn.configure(state="disabled")
             self.status_var.set("Отмена…")
             self._append_log("Запрошена отмена. Завершается текущая операция…")
@@ -802,7 +793,7 @@ class App(tk.Tk):
         self.start_btn.configure(state="normal")
         self.collect_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
-        self.finder = None
+        self.analysis_cancel_event = None
         self.worker = None
         self._refresh_workflow()
         if self.closing_after_cancel:
@@ -836,11 +827,13 @@ class App(tk.Tk):
                     title = result_title(summary)
                     self.status_var.set(title)
                     lines = [title, f'Фотографий в съёмке: {summary.photo_count}', f'Найдено людей: {summary.found_people}',
-                             f'Лиц определено: {summary.identified_faces}; не определено: {summary.unidentified_faces}',
-                             f'Фотографий для проверки: {summary.review_photos}']
+                             f'Детекции с назначенным ID (включая предварительные): {summary.identified_faces}; без ID после фильтрации: {summary.unidentified_faces}',
+                             f'Пропущено детекций по качеству: {summary.ignored_quality_faces}; на уже выбранных групповых фото: {summary.ignored_group_faces}',
+                             f'Фотографий с диагностическими записями: {summary.review_photos} (записей: {summary.review_rows})']
                     if getattr(summary, 'discovery_status', False):
-                        lines[2] = f'Подтверждённых ID: {summary.found_people}'
-                        lines.insert(3, f'Редких ID: {summary.rare_people}; неподтверждённых ID: {summary.unconfirmed_people}')
+                        lines.insert(2, f'Фотографии для ручной проверки личности: {summary.identity_review_photos}')
+                        lines[3] = f'Подтверждённых ID: {summary.found_people}'
+                        lines.insert(4, f'Редких ID в отчёте: {summary.rare_people}; неподтверждённых ID: {summary.unconfirmed_people}')
                         lines.append(f'Наблюдений редких и неподтверждённых ID (вне отбора): {summary.provisional_faces}')
                         if summary.provisional_csv is not None:
                             lines.append(f'Отдельный CSV для проверки: {summary.provisional_csv}')
@@ -856,8 +849,8 @@ class App(tk.Tk):
                     if summary.xmp_enabled:
                         lines.append(f'XMP: обновлено {summary.xmp_written}; без изменений {summary.xmp_unchanged}; ошибок {summary.xmp_failed}')
                     if summary.review_csv is not None:
-                        lines.append(f'Отчёт проверки: {summary.review_csv}')
-                    lines += ['', f'Без уверенных совпадений: {summary.no_match_photos}',
+                        lines.append(f'Подробный CSV диагностики: {summary.review_csv}')
+                    lines += ['', f'Обработанных фотографий без подтверждённого совпадения: {summary.no_match_photos}',
                               f'Полностью исключено отбором качества: {summary.quality_excluded_photos}',
                               f'Не удалось прочитать/проанализировать: {summary.unreadable_photos}',
                               f'Перемещение заблокировано ошибкой XMP: {summary.metadata_blocked}',

@@ -206,18 +206,6 @@ class AnalysisCache:
                 self.db.execute('VACUUM')
             self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
-    def refresh_pixels(self, path, old_stamp, new_stamp, pixels):
-        if self.db is None or not old_stamp or not new_stamp or not pixels:
-            return 0
-        try:
-            cursor = self.db.execute('UPDATE analyses SET stamp=? WHERE path=? AND stamp=? AND pixels=?',
-                                     (new_stamp, self.path_key(path), old_stamp, pixels))
-            self.changed()
-            return cursor.rowcount
-        except sqlite3.Error as exc:
-            self.fail(exc)
-            return 0
-
     def close(self, report=True):
         if self.db is not None:
             try:

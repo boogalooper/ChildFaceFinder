@@ -40,7 +40,7 @@ def test_workflow_matrix(engine_module, monkeypatch, tmp_path, scenario, output,
         return
     result = runner.run(ref_arg, source, csv_path)
     provisional = scenario == 'discover'
-    expected = 'Иван' if not provisional else 'Неподтверждённое_Лицо_0001'
+    expected = 'Иван' if not provisional else 'Неподтверждённое_Лицо_001'
     assert result.found_people == int(not provisional)
     assert result.identified_faces == 1
     assert result.unconfirmed_people == int(provisional)
@@ -53,7 +53,7 @@ def test_workflow_matrix(engine_module, monkeypatch, tmp_path, scenario, output,
             assert result.provisional_csv == tmp_path/'list_unconfirmed.csv'
             with result.provisional_csv.open(encoding='utf-8-sig') as file:
                 rows = list(csv.reader(file, delimiter=';'))
-                assert rows[1][0] == 'Лицо_0001'
+                assert rows[1][0] == 'Лицо_001'
                 assert rows[1][1].startswith('неподтверждённый')
             assert len(list(tmp_path.rglob('*.csv'))) == 2
         else:

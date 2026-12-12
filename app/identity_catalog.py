@@ -49,7 +49,7 @@ def recognition_issues(face, *, anchor=False, min_face_px=45, blur_threshold=45)
     return issues
 
 
-def _gallery(vectors, limit=8):
+def _gallery(vectors, limit=8, min_distance=1e-6):
     """Deterministic farthest-point sampling retains different confident views."""
     matrix = np.stack(vectors)
     selected = [0]
@@ -57,7 +57,7 @@ def _gallery(vectors, limit=8):
     while len(selected) < min(limit, len(matrix)):
         distances[selected] = -1
         index = int(np.argmax(distances))
-        if distances[index] < 1e-6:
+        if distances[index] < min_distance:
             break
         selected.append(index)
         distances = np.minimum(distances, 1 - matrix @ matrix[index])
@@ -68,7 +68,8 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
                       min_face_px=45, blur_threshold=45, log=None, galleries_out=None,
                       max_gap_seconds=12., max_filename_gap=5, contextual=False, retry=None,
                       dry_run=False, group_builder=None, refine_series=True,
-                      production_average=False, status_out=None, status_reasons_out=None):
+                      production_average=False, status_out=None, status_reasons_out=None,
+                      ignored_out=None, reject_blur=True):
     """Group reliable faces globally, then match weaker faces to frozen galleries.
 
     details holds the same match tuples as the reference matcher. Unresolved
@@ -232,6 +233,7 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
         from discovery_context import merge_context_groups
         groups = merge_context_groups(groups, entries, analyses, threshold, margin, cancel, log,
                     gallery_builder=_gallery, max_gap_seconds=max_gap_seconds, max_filename_gap=max_filename_gap)
+    saved_names = names_seen.copy()
     number = max([int(n.split('_')[1]) for n in names_seen if re.fullmatch(r'Лицо_\d+', n)] or [0]) + 1
     for group in groups:
         if group['name'] is None:
@@ -346,6 +348,39 @@ def assign_identities(analyses, folder, threshold, margin, cancel, *, details=No
                 details[id(face)] = (None, *info[1:5], '; '.join(issue))
                 rejected += 1
         log(f'Финальная проверка слабых назначений: исключено={rejected}')
+        ignored = set()
+        recover_residuals(entries, groups, statuses, original_support, details,
+                          threshold, margin, options, cancel, log, ignored, reject_blur)
+        if ignored_out is not None:
+            ignored_out.update(ignored)
+        remaining = {info[0] for info in details.values()}
+        retired = set()
+        for g in groups:
+            name = g['name']
+            if statuses[name] == 'confirmed':
+                continue
+            members = [i for i in g['members'] if details[id(entries[i][1])][0] == name]
+            if len(members) == len(g['members']):
+                continue
+            g['members'] = members
+            g['photos'] = {entries[i][0] for i in members}
+            if members:
+                vectors = np.stack([entries[i][1].embedding for i in members])
+                g['gallery'] = _gallery(vectors / np.linalg.norm(vectors, axis=1, keepdims=True))
+            if name not in remaining and name not in saved_names:
+                retired.add(name)
+            elif len(members) < 3:
+                statuses[name] = status_out[name] = 'rare' if len(members) == 2 else 'unconfirmed'
+                status_reasons[name] = f'Осталось исходных опор: {len(members)}'
+                if status_reasons_out is not None:
+                    status_reasons_out[name] = status_reasons[name]
+        if retired:
+            groups = [g for g in groups if g['name'] not in retired]
+            names = [g['name'] for g in groups]
+            for name in retired:
+                status_out.pop(name, None)
+                if status_reasons_out is not None:
+                    status_reasons_out.pop(name, None)
     assignments = {id(face): details[id(face)][0] for _, face in entries
                    if details[id(face)][0] is not None}
     # Flag separate but similar groups for review, without forcing a merge.
@@ -460,3 +495,71 @@ def resolve_reference_conflicts(rows, references, threshold, margin):
         else:
             result[idx] = face, (None, *info[1:5], 'неоднозначное назначение лиц кадра')
     return result
+
+
+def _cluster_score(matrix, vector):
+    """Use up to three distinct views, starting with the closest original."""
+    distances = gallery_distances(matrix, vector)
+    chosen = []
+    for idx in np.argsort(distances, kind='stable'):
+        if chosen and np.any(matrix[chosen] @ matrix[idx] > .99):
+            continue
+        chosen.append(idx)
+        if len(chosen) == 3:
+            break
+    return float(np.median(distances[chosen])), len(chosen)
+
+
+def recover_residuals(entries, groups, statuses, support, details, threshold, margin,
+                      options, cancel, log, ignored, reject_blur):
+    from collections import Counter, defaultdict
+
+    matrices = {g['name']: support[g['name']][1] if g['name'] in support else g['gallery']
+                for g in groups}
+    occupied = defaultdict(set)
+    for photo, face in entries:
+        occupied[photo].add(details[id(face)][0])
+    proposals = []
+    claims = Counter()
+    for photo, face in entries:
+        cancel()
+        source = details[id(face)][0]
+        if statuses.get(source) == 'confirmed':
+            continue
+        blur = getattr(face, 'blur_score', None)
+        reasons = getattr(face, 'quality_reasons', ()) or ()
+        clipped = any('фактически обрезан' in reason for reason in reasons)
+        if clipped or (reject_blur and blur is not None and blur < options['blur_threshold'] * .5):
+            ignored.add(id(face))
+            info = details[id(face)]
+            details[id(face)] = (None, *info[1:5], 'явно обрезанное или сильно нерезкое лицо')
+            continue
+        if recognition_issues(face, **options):
+            continue
+        vector = np.asarray(face.embedding, dtype=np.float32)
+        vector = vector / np.linalg.norm(vector)
+        scores = []
+        for name, matrix in matrices.items():
+            if name != source:
+                score, count = _cluster_score(matrix, vector)
+                scores.append((score, name, count))
+        if not scores:
+            continue
+        scores.sort()
+        score, winner, count = scores[0]
+        runner, rival = scores[1][:2] if len(scores) > 1 else (None, None)
+        if (statuses[winner] != 'confirmed' or count < 3 or winner in occupied[photo]
+                or score > threshold or (runner is not None and runner-score < max(margin, 1e-6))):
+            continue
+        proposals.append((photo, face, source, (winner, winner, score, rival, runner, None)))
+        claims[photo, winner] += 1
+    suggested = 0
+    for photo, face, source, info in proposals:
+        cancel()
+        winner, _, score, rival, runner, _ = info
+        if claims[photo, winner] == 1:
+            suggested += 1
+            competitor = f'{rival} ({runner:.4f})' if rival else 'нет'
+            log(f'{photo} {face.bbox}: {source or "без ID"}, кандидат для проверки {winner} ({score:.4f}), конкурент {competitor}')
+    log(f'Сопоставление по нескольким исходным опорам: предложено для проверки={suggested}; '
+        f'пропущено по качеству={len(ignored)}')

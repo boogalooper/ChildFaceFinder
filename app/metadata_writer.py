@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 import copy
 import embedded_xmp
 from stage_progress import track
@@ -12,6 +13,8 @@ from typing import Callable, Iterable
 import xml.etree.ElementTree as ET
 
 from runtime_safety import atomic_path, file_snapshot, _UNCHECKED
+
+_DISCOVERY_KEYWORD = re.compile(r'(?:(?:Редкое|Неподтверждённое)_)?(?:Лицо|Ребёнок)_[0-9]{3,}')
 
 _XML_LOCK = threading.RLock()
 
@@ -232,7 +235,7 @@ class XmpMetadataWriter:
         return tuple(result)
 
     @classmethod
-    def _sync_people(cls, tree, people):
+    def _sync_people(cls, tree, people, sync_discovery_ids=False):
         root = copy.deepcopy(tree.getroot())
         before = ET.tostring(root)
         previous_values = cls._people_values(root)
@@ -250,6 +253,8 @@ class XmpMetadataWriter:
         if desc.find(hierarchy_tag) is not None or hierarchy_tag in desc.attrib:
             bag, values = cls._bag_values(desc, hierarchy_tag)
             for value in values:
+                if sync_discovery_ids and _DISCOVERY_KEYWORD.fullmatch(value):
+                    cls._remove_value(bag, value)
                 if value.startswith('People|'):
                     old.add(value[len('People|'):])
                     old.add(value.rsplit('|', 1)[-1])
@@ -258,7 +263,9 @@ class XmpMetadataWriter:
             cls._remove_value(bag, 'ChildFaceFinder|Best')
         desc = cls._description(root, subject_tag)
         if desc.find(subject_tag) is not None or subject_tag in desc.attrib:
-            bag, _ = cls._bag_values(desc, subject_tag)
+            bag, values = cls._bag_values(desc, subject_tag)
+            if sync_discovery_ids:
+                old.update(value for value in values if _DISCOVERY_KEYWORD.fullmatch(value))
             for name in old:
                 cls._remove_value(bag, name)
         people = sorted({' '.join(p.split()) for p in people if p.strip()}, key=str.casefold)
@@ -348,6 +355,7 @@ class XmpMetadataWriter:
         legacy_best: bool = True,
         review_photos: set[Path] | None = None,
         progress=lambda done, total, name: None,
+        sync_discovery_ids: bool = False,
     ) -> XmpExportSummary:
         best_photos = best_photos or set()
         marked_review = review_photos or set()
@@ -417,7 +425,7 @@ class XmpMetadataWriter:
                                 renamed = True
                 changed = renamed
                 if sync_people and write_people:
-                    changed = self._sync_people(tree, people) or changed
+                    changed = self._sync_people(tree, people, sync_discovery_ids) or changed
                     if review_photos is not None:
                         changed = self._sync_review_marker(tree, image_path in marked_review) or changed
                 elif write_people:

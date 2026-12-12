@@ -139,5 +139,5 @@ def test_demoted_group_excluded_from_all_automatic_output(engine_module, monkeyp
     assert len(rows)==4 and all('конкурирующая группа' in row[1] for row in rows[1:])
     for a in aa:
         x=a.path.with_suffix('.xmp')
-        assert values(x,IPTC_NS,'PersonInImage')==['Неподтверждённое_Лицо_0001']
+        assert values(x,IPTC_NS,'PersonInImage')==['Неподтверждённое_Лицо_001']
         assert REVIEW_KEYWORD in values(x,DC_NS,'subject') and not values(x,XMP_NS,'Label')

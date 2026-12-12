@@ -97,3 +97,12 @@ def test_windowed_entry_reports_import_failure(monkeypatch, tmp_path, capsys):
     assert launch.main() == 1
     assert 'ModuleNotFoundError' in (tmp_path / 'childfacefinder_startup.log').read_text(encoding='utf-8')
     assert 'ModuleNotFoundError' in capsys.readouterr().err
+
+
+def test_gui_import_does_not_load_analysis_dependencies():
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, '-c',
+                    "import sys, app; assert not {'engine', 'cv2', 'numpy', 'scipy', "
+                    "'image_loader'}.intersection(sys.modules)"],
+                   cwd=ROOT / 'app', check=True)

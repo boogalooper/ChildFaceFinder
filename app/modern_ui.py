@@ -122,11 +122,9 @@ def build(app):
     third = panel(left, '03   Метаданные XMP')
     master = ttk.Checkbutton(third, text='Записывать метаданные XMP', variable=app.xmp_enabled_var)
     master.pack(anchor='w')
-    app.people_check = ttk.Checkbutton(third, text='Перезаписать список найденных людей', variable=app.write_xmp_var)
-    app.people_check.pack(anchor='w', pady=(6, 0))
     app.best_check = ttk.Checkbutton(third, text='Отметить лучшие кадры в сериях цветом', variable=app.best_series_var)
     app.best_check.pack(anchor='w', pady=(4, 0))
-    app._main_controls.extend((master, app.people_check, app.best_check))
+    app._main_controls.extend((master, app.best_check))
     app.metadata_hint = ttk.Label(third, wraplength=560, style='Muted.TLabel')
     app.metadata_hint.pack(anchor='w', pady=(6, 0))
     third.pack_configure(fill='both', expand=True, pady=0)
@@ -176,7 +174,7 @@ def build(app):
             label.configure(wraplength=width)
     left.bind('<Configure>', wrap, add='+')
     for variable in (app.scenario_var, app.output_mode_var, app.transfer_var, app.xmp_enabled_var,
-                     app.write_xmp_var, app.best_series_var, app.ref_var, app.photos_var,
+                     app.best_series_var, app.ref_var, app.photos_var,
                      app.output_var, app.destination_var, app.best_label_var, app.filter_quality_var):
         variable.trace_add('write', lambda *_: app._refresh_workflow())
     app._refresh_workflow()

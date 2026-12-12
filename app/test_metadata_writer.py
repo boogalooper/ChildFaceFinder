@@ -207,3 +207,22 @@ def test_embedded_snapshot_skips_write_if_same_semantics(tmp_path,monkeypatch):
     monkeypatch.setattr(embedded_xmp,'write',forbidden)
     result=writer.export({image:{'Alice'}},{image},**kwargs)
     assert result.unchanged_files==1 and result.failed_files==0 and not result.embedded_written
+
+
+def test_discovery_replaces_orphan_numbered_keywords(tmp_path):
+    writer = XmpMetadataWriter()
+    image = tmp_path / 'group.CR3'
+    image.touch()
+    writer.export({image: {'Лицо_006'}})
+    xmp = image.with_suffix('.xmp')
+    tree = ET.parse(xmp)
+    for ns, tag in ((DC_NS, 'subject'), (LR_NS, 'hierarchicalSubject')):
+        bag = tree.find(f'.//{{{ns}}}{tag}/{{{RDF_NS}}}Bag')
+        for value in ('Лицо_0001', 'Редкое_Лицо_0021', 'Класс 1А'):
+            ET.SubElement(bag, f'{{{RDF_NS}}}li').text = value
+    tree.write(xmp, encoding='utf-8')
+    args = dict(sync_people=True, sync_discovery_ids=True, legacy_best=False)
+    assert writer.export({image: {'Лицо_006'}}, **args).written_files == 1
+    assert set(_values(xmp, f'{{{DC_NS}}}subject')) == {'Лицо_006', 'Класс 1А'}
+    assert set(_values(xmp, f'{{{LR_NS}}}hierarchicalSubject')) == {'People|Лицо_006', 'Класс 1А'}
+    assert writer.export({image: {'Лицо_006'}}, **args).unchanged_files == 1
